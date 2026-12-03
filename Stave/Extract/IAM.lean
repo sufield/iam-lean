@@ -466,3 +466,76 @@ def transformIAMUserAccessKeys (raw : Json) (userArn : String) (asOf : String) :
     == (true, true, false) &&
   -- same-account root is not cross-account
   crossAccountTrust (doc .null) "999888777666" == (false, false, false)
+
+-- Managed policy versions (CTL.IAM.POLICY.VERSIONS.*) ------------------------
+-- policy-versions-<name>.json : `aws iam list-policy-versions`
+-- policy-version-<name>-<id>.json : `aws iam get-policy-version` for one version
+-- Both merge onto the aws_iam_policy asset arn:aws:iam::<acct>:policy/<name>.
+-- Main joins them to the users that attach the policy.
+
+/-- `list-policy-versions` → identity.policy.version_count on the policy. -/
+def transformPolicyVersionList (raw : Json) (accountId policyName : String) : Option ObsAsset :=
+  if policyName.isEmpty || (getObj raw "Versions") == .null then none
+  else
+    let versions := getArr raw "Versions"
+    let defaultId := (versions.find? fun v => getOptBool v "IsDefaultVersion" == some true).bind
+      (getOptStr · "VersionId")
+    some (awsAsset ("arn:aws:iam::" ++ accountId ++ ":policy/" ++ policyName) "aws_iam_policy"
+      (Json.mkObj [("identity", Json.mkObj [
+        ("kind", .str "policy"),
+        ("policy", Json.mkObj ([("version_count", .num versions.length)] ++
+          (match defaultId with | some d => [("default_version_id", .str d)] | none => [])))
+      ])]))
+
+/-- Allow-statement actions of a policy document (string or list). -/
+def allowActions (doc : Json) : List String :=
+  let stmts := match getObj doc "Statement" with
+    | .arr a => a.toList
+    | .null => []
+    | j => [j]
+  stmts.flatMap fun st =>
+    if getOptStr st "Effect" != some "Allow" then []
+    else match getObj st "Action" with
+      | .str s => [s]
+      | .arr a => a.toList.filterMap fun j => match j with | .str s => some s | _ => none
+      | _ => []
+
+/-- One `get-policy-version` response. The file name gives `<name>-<VersionId>`;
+    the version ID is read from the response, and stripped from the end of
+    `nameAndVersion` to get the policy name. -/
+def transformPolicyVersion (raw : Json) (accountId nameAndVersion : String) : Option ObsAsset :=
+  let pv := getObj raw "PolicyVersion"
+  match getOptStr pv "VersionId" with
+  | none => none
+  | some vid =>
+    let suffix := "-" ++ vid
+    if !nameAndVersion.endsWith suffix then none
+    else
+      let name := (nameAndVersion.dropEnd suffix.length).toString
+      let isDefault := (getOptBool pv "IsDefaultVersion").getD false
+      let actions := allowActions (getObj pv "Document")
+      some (awsAsset ("arn:aws:iam::" ++ accountId ++ ":policy/" ++ name) "aws_iam_policy"
+        (Json.mkObj [("identity", Json.mkObj [
+          ("kind", .str "policy"),
+          ("policy", Json.mkObj [("versions", Json.mkObj [(vid, Json.mkObj [
+            ("is_default", .bool isDefault),
+            ("actions", Json.arr (actions.map Json.str).toArray)
+          ])])])
+        ])]))
+
+#guard
+  let raw := Json.mkObj [("Versions", Json.arr #[
+    Json.mkObj [("VersionId", .str "v2"), ("IsDefaultVersion", .bool true)],
+    Json.mkObj [("VersionId", .str "v1"), ("IsDefaultVersion", .bool false)]])]
+  match transformPolicyVersionList raw "1" "p" with
+  | some a => getOptNat (getObj (getObj a.properties "identity") "policy") "version_count" == some 2
+  | none => false
+
+#guard
+  let raw := Json.mkObj [("PolicyVersion", Json.mkObj [("VersionId", .str "v1"),
+    ("IsDefaultVersion", .bool false),
+    ("Document", Json.mkObj [("Statement", Json.mkObj [("Effect", .str "Allow"),
+      ("Action", .str "*"), ("Resource", .str "*")])])])]
+  match transformPolicyVersion raw "1" "my-policy-v1" with
+  | some a => a.id == "arn:aws:iam::1:policy/my-policy"
+  | none => false

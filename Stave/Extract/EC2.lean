@@ -183,3 +183,46 @@ def transformEC2SGRules (raw : Json) (sgArn : String) : Option ObsAsset :=
   match transformEC2SecurityGroups raw with
   | [a] => a.assetType == "aws_ec2_security_group" && a.vendor == "aws"
   | _ => false
+
+/-- `ec2 describe-snapshots` → one `aws_ebs_snapshot` per snapshot. `perms` are
+    `describe-snapshot-attribute --attribute createVolumePermission` responses
+    (each names its SnapshotId); a snapshot without one has unknown sharing. -/
+def transformEBSSnapshots (raw : Json) (account region : String) (perms : List Json) : List ObsAsset :=
+  (getArr raw "Snapshots").filterMap fun snap =>
+    match getOptStr snap "SnapshotId" with
+    | none => none
+    | some sid =>
+      let encrypted := (getOptBool snap "Encrypted").getD false
+      let sharing : List (String × Json) :=
+        match perms.find? (fun p => getOptStr p "SnapshotId" == some sid) with
+        | none => []
+        | some p =>
+          let entries := getArr p "CreateVolumePermissions"
+          let isPublic := entries.any fun e => getOptStr e "Group" == some "all"
+          let crossAccount := entries.any fun e =>
+            match getOptStr e "UserId" with | some u => u != account | none => false
+          [("is_public", .bool isPublic),
+           ("access", Json.mkObj [("has_cross_account_share", .bool crossAccount)]),
+           ("ebs_shared", .bool (!entries.isEmpty))]
+      let shared := match sharing.lookup "ebs_shared" with
+        | some v => [("snapshot_shared", v)]
+        | none => []
+      some (awsAsset
+        ("arn:aws:ec2:" ++ region ++ ":" ++ account ++ ":snapshot/" ++ sid)
+        "aws_ebs_snapshot"
+        (Json.mkObj [("compute", Json.mkObj ([
+          ("kind", .str "ebs_snapshot"),
+          ("encrypted", .bool encrypted),
+          ("ebs", Json.mkObj ([("snapshot_encrypted", .bool encrypted)] ++ shared))
+        ] ++ sharing.filter (·.1 != "ebs_shared")))]))
+
+#guard
+  let raw := Json.mkObj [("Snapshots", Json.arr #[Json.mkObj [("SnapshotId", .str "snap-1"), ("Encrypted", .bool false)]])]
+  let perm := Json.mkObj [("SnapshotId", .str "snap-1"),
+    ("CreateVolumePermissions", Json.arr #[Json.mkObj [("Group", .str "all")]])]
+  match transformEBSSnapshots raw "1" "us-east-1" [perm] with
+  | [a] =>
+    let c := getObj a.properties "compute"
+    a.id == "arn:aws:ec2:us-east-1:1:snapshot/snap-1" && getOptBool c "is_public" == some true &&
+    getOptBool (getObj c "ebs") "snapshot_shared" == some true
+  | _ => false

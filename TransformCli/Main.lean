@@ -1,4 +1,7 @@
 import Stave.Extract.S3
+import Stave.Extract.S3Access
+import Stave.Extract.SNS
+import Stave.Extract.Cognito
 import Stave.Extract.IAM
 import Stave.Extract.EC2
 import Stave.Extract.KMS
@@ -11,11 +14,18 @@ import Stave.Extract.Escalation
 /-! transform — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
 
 Usage:
-  transform <input-dir> <output-dir> [--account-id ID] [--region REGION]
+  transform <input-dir> <output-dir> [--account-id ID] [--region REGION] [--now TIME]
 
 Reads every .json file in <input-dir>, routes each to the appropriate
 extractor by filename pattern, merges enrichment assets by ID, and writes
 two obs.v0.1 snapshots (one hour apart) to <output-dir>.
+
+--now TIME sets the capture time of the first snapshot (YYYY-MM-DDTHH:MM:SSZ,
+default 2026-01-01T12:00:00Z); the second is one hour later. Each file is
+named after its capture time (2026-01-01T120000Z.json), so snapshots taken
+with different --now values can be merged into one directory. Time-dependent
+facts, such as access-key age, are measured against TIME. Unknown options are
+rejected.
 
 Exit codes: 0 = wrote observations, 1 = no assets extracted, 2 = usage error -/
 
@@ -75,11 +85,77 @@ private def entityFromFilename (filename pfx : String) : String :=
 
 /-- Capture times written into the two output snapshots (one hour apart, for
     duration-based controls). Access-key age is measured against the first. -/
-def snapshotTime1 : String := "2026-01-01T12:00:00Z"
-def snapshotTime2 : String := "2026-01-01T13:00:00Z"
+def defaultNow : String := "2026-01-01T12:00:00Z"
+
+/-- Proleptic Gregorian date for a day count since 1970-01-01 (Hinnant's
+    civil_from_days); the inverse of `daysFromCivil`. -/
+def civilFromDays (z : Int) : Int × Int × Int :=
+  let z := z + 719468
+  let era := (if z ≥ 0 then z else z - 146096) / 146097
+  let doe := z - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  (if m ≤ 2 then y + 1 else y, m, d)
+
+private def pad2 (n : Int) : String := if n < 10 then s!"0{n}" else s!"{n}"
+
+/-- Parse `YYYY-MM-DDTHH:MM:SSZ` into seconds since the epoch. -/
+def parseUtc? (ts : String) : Option Int :=
+  if ts.length != 20 || !ts.endsWith "Z" || ts.toList[10]? != some 'T' then none
+  else
+    match isoDay? ts, ((ts.drop 11).take 8).toString.splitOn ":" with
+    | some day, [h, mi, se] =>
+      match h.toNat?, mi.toNat?, se.toNat? with
+      | some h, some mi, some se =>
+        if h < 24 && mi < 60 && se < 60 then
+          some (day * 86400 + h * 3600 + mi * 60 + se)
+        else none
+      | _, _, _ => none
+    | _, _ => none
+
+/-- Format seconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ`. -/
+def formatUtc (secs : Int) : String :=
+  let day := if secs ≥ 0 then secs / 86400 else (secs - 86399) / 86400
+  let rem := secs - day * 86400
+  let (y, m, d) := civilFromDays day
+  s!"{y}-{pad2 m}-{pad2 d}T{pad2 (rem / 3600)}:{pad2 (rem % 3600 / 60)}:{pad2 (rem % 60)}Z"
+
+/-- Route a response by its content when its file name isn't recognized.
+    These AWS CLI responses name their entity inside the JSON:
+    `get-role` ({"Role": …}), `get-user` ({"User": …}), `get-role-policy` /
+    `get-user-policy` / `get-group-policy` (PolicyDocument + RoleName/UserName/
+    GroupName), `get-policy-version` is not here (it has no policy name), and
+    `opensearch describe-domain` ({"DomainStatus": …}). -/
+def extractByContent (raw : Json) (accountId : String) : List ObsAsset :=
+  let role := getObj raw "Role"
+  let user := getObj raw "User"
+  if role != .null && (getOptStr role "RoleName").isSome then
+    transformIAMRoles (Json.mkObj [("Roles", Json.arr #[role])])
+  else if user != .null && (getOptStr user "UserName").isSome then
+    transformIAMUsers (Json.mkObj [("Users", Json.arr #[user])])
+  else if getObj raw "PolicyDocument" != .null then
+    (transformIAMInlinePolicy raw accountId).toList
+  else if getObj raw "DomainStatus" != .null then
+    (transformOpenSearchDomain raw).toList
+  else []
+
+/-- Snapshot file name for a capture time: colons removed, `.json` added. -/
+def snapshotFileName (ts : String) : String := (ts.replace ":" "") ++ ".json"
+
+#guard formatUtc 0 == "1970-01-01T00:00:00Z"
+#guard (parseUtc? "2026-01-01T12:00:00Z").map formatUtc == some "2026-01-01T12:00:00Z"
+#guard (parseUtc? "2026-12-31T23:30:00Z").map (fun t => formatUtc (t + 3600)) == some "2027-01-01T00:30:00Z"
+#guard (parseUtc? "2024-02-28T23:00:00Z").map (fun t => formatUtc (t + 3600)) == some "2024-02-29T00:00:00Z"
+#guard parseUtc? "2026-01-01" == none
+#guard parseUtc? "2026-13-01T00:00:00Z" == none
+#guard snapshotFileName "2026-01-10T00:00:00Z" == "2026-01-10T000000Z.json"
 
 /-- Route a filename to the appropriate extractor(s). Returns extracted assets. -/
-def extractFile (filename : String) (raw : Json) (accountId : String) : List ObsAsset :=
+def extractFile (filename : String) (raw : Json) (accountId : String) (now : String := defaultNow) : List ObsAsset :=
   -- S3
   if filename == "s3_buckets.json" then transformS3Buckets raw
   else if filename.startsWith "s3-encryption-" then
@@ -94,10 +170,31 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
     (transformS3Logging raw (entityFromFilename filename "s3-logging-")).toList
   else if filename.startsWith "s3-policy-" then
     (transformS3BucketPolicy raw (entityFromFilename filename "s3-policy-")).toList
+  else if filename.startsWith "s3-object-lock-" then
+    [S3Access.transformS3ObjectLock raw (entityFromFilename filename "s3-object-lock-")]
+  else if filename.startsWith "s3-website-" then
+    [S3Access.transformS3Website raw (entityFromFilename filename "s3-website-")]
+  else if filename.startsWith "s3-cors-" then
+    [S3Access.transformS3Cors raw (entityFromFilename filename "s3-cors-")]
+  -- get-bucket-acl: access facts are derived after merging (they need the PAB)
+  else if filename.startsWith "s3-acl-" then
+    [awsAsset ("arn:aws:s3:::" ++ entityFromFilename filename "s3-acl-") "aws_s3_bucket" (Json.mkObj [])]
+  -- get-trail-status: joined to its trail after merging (the response names no trail)
+  -- (collected by `main`)
   else if filename.startsWith "s3-ownership-" then
     (transformS3Ownership raw (entityFromFilename filename "s3-ownership-")).toList
   else if filename.startsWith "s3-lifecycle-" then
     (transformS3Lifecycle raw (entityFromFilename filename "s3-lifecycle-")).toList
+  -- IAM: alternate names for inline-policy lists (the response names no entity,
+  -- so the file name must): iam-role-policies-<role>, iam_role_policies_<role>,
+  -- iam-user-policies-<user>, iam_user_policies_<user>
+  else if filename.startsWith "iam-role-policies-" || filename.startsWith "iam_role_policies_" then
+    let pfx := if filename.startsWith "iam-role-policies-" then "iam-role-policies-" else "iam_role_policies_"
+    (transformIAMRoleInline raw ("arn:aws:iam::" ++ accountId ++ ":role/" ++ entityFromFilename filename pfx)).toList
+  else if filename.startsWith "iam-user-policies-" || filename.startsWith "iam_user_policies_" then
+    let pfx := if filename.startsWith "iam-user-policies-" then "iam-user-policies-" else "iam_user_policies_"
+    let userName := entityFromFilename filename pfx
+    (transformIAMUserInline raw accountId ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName)).toList
   -- IAM
   else if filename == "iam_roles.json" then transformIAMRoles raw
   else if filename == "iam_users.json" then transformIAMUsers raw
@@ -130,7 +227,7 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
   else if filename.startsWith "iam-access-keys-" || filename.startsWith "user-access-keys-" then
     let pfx := if filename.startsWith "iam-access-keys-" then "iam-access-keys-" else "user-access-keys-"
     let userName := entityFromFilename filename pfx
-    (transformIAMUserAccessKeys raw ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName) snapshotTime1).toList
+    (transformIAMUserAccessKeys raw ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName) now).toList
   else if filename.startsWith "role-inline-" then
     let roleName := entityFromFilename filename "role-inline-"
     (transformIAMRoleInline raw ("arn:aws:iam::" ++ accountId ++ ":role/" ++ roleName)).toList
@@ -142,11 +239,21 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
     (transformIAMUserInline raw accountId ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName)).toList
   else if filename.startsWith "user-policy-" || filename.startsWith "group-policy-" || filename.startsWith "role-policy-" then
     (transformIAMInlinePolicy raw accountId).toList
+  else if filename.startsWith "policy-versions-" then
+    (transformPolicyVersionList raw accountId (entityFromFilename filename "policy-versions-")).toList
+  else if filename.startsWith "policy-version-" then
+    (transformPolicyVersion raw accountId (entityFromFilename filename "policy-version-")).toList
   else if filename.startsWith "policy-doc-" then
     let policyName := entityFromFilename filename "policy-doc-"
     (transformManagedPolicyDoc raw accountId policyName).toList
   -- EC2
-  else if filename == "ec2_volumes.json" then transformEC2Volumes raw accountId
+  else if filename == "ec2_volumes.json" || filename == "ebs_volumes.json" then transformEC2Volumes raw accountId
+  -- SNS: get-topic-attributes (sns-attributes-<topic>.json)
+  -- Cognito: describe-user-pool (cognito-pool-<id>.json)
+  else if filename.startsWith "cognito-pool-" then
+    (Cognito.transformUserPool raw).toList
+  else if filename.startsWith "sns-attributes-" then
+    (SNS.transformSNSTopicAttributes raw accountId).toList
   else if filename == "ec2_instances.json" then transformEC2Instances raw accountId
   else if filename == "ec2_security_groups.json" then transformEC2SecurityGroups raw
   else if filename.startsWith "sg-rules-" then
@@ -180,8 +287,9 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
   else if filename == "config_recorders.json" then transformConfigRecorders raw accountId
   else if filename.startsWith "es_domain_" then (transformOpenSearchDomain raw).toList
   else if filename == "lambda_functions.json" then transformLambdaFunctions raw
-  -- Unrecognized → skip
-  else []
+  -- Unrecognized name: route by content (get-role, get-user, get-*-policy,
+  -- describe-domain responses name their entity), otherwise skip
+  else extractByContent raw accountId
 
 /-- Build an obs.v0.1 snapshot JSON. -/
 def buildSnapshot (assets : List ObsAsset) (capturedAt : String) : Json :=
@@ -204,7 +312,7 @@ def parseFlag (args : List String) (flag : String) (default : String) : String :
 def main (args : List String) : IO UInt32 := do
   let positional := args.filter (!·.startsWith "--")
   if positional.length < 2 then
-    IO.eprintln "Usage: transform <input-dir> <output-dir> [--account-id ID] [--region REGION]"
+    IO.eprintln "Usage: transform <input-dir> <output-dir> [--account-id ID] [--region REGION] [--now YYYY-MM-DDTHH:MM:SSZ]"
     IO.eprintln ""
     IO.eprintln "Converts raw AWS CLI JSON files to obs.v0.1 observations."
     IO.eprintln "Reads every .json file in <input-dir>, writes two snapshots to <output-dir>."
@@ -212,7 +320,21 @@ def main (args : List String) : IO UInt32 := do
   let inputDir := positional[0]!
   let outputDir := positional[1]!
   let accountId := parseFlag args "--account-id" "unknown"
-  let _region := parseFlag args "--region" "us-east-1"
+  let region := parseFlag args "--region" "us-east-1"
+  -- Reject unknown options instead of ignoring them.
+  let known := ["--account-id", "--region", "--now"]
+  match args.find? (fun a => a.startsWith "--" && !known.contains a) with
+  | some bad =>
+    IO.eprintln s!"Unknown option: {bad}"
+    IO.eprintln "Usage: transform <input-dir> <output-dir> [--account-id ID] [--region REGION] [--now YYYY-MM-DDTHH:MM:SSZ]"
+    return 2
+  | none => pure ()
+  let nowArg := parseFlag args "--now" defaultNow
+  let nowSecs ← match parseUtc? nowArg with
+    | some t => pure t
+    | none =>
+      IO.eprintln s!"Invalid --now value: {nowArg} (expected YYYY-MM-DDTHH:MM:SSZ, e.g. 2026-01-01T12:00:00Z)"
+      return 2
 
   -- Read all .json files from input directory
   let entries ← System.FilePath.readDir inputDir
@@ -226,12 +348,38 @@ def main (args : List String) : IO UInt32 := do
   let mut allAssets : List ObsAsset := []
   let mut processed : Nat := 0
   let mut skipped : Nat := 0
+  -- Responses joined after merging: bucket policies and ACLs (their access facts
+  -- need the bucket's PAB) and trail statuses (the response names no trail).
+  let mut bucketPolicies : List (String × Json) := []
+  let mut bucketAcls : List (String × Json) := []
+  let mut trailStatuses : List (String × Json) := []
+  -- EBS snapshots (describe-snapshots) and their createVolumePermission attributes
+  let mut snapshotLists : List Json := []
+  let mut snapshotPerms : List Json := []
 
   for entry in jsonFiles do
     let content ← IO.FS.readFile entry.path
     match Json.parse content with
     | .ok raw =>
-      let assets := extractFile entry.fileName raw accountId
+      let fn := entry.fileName
+      if fn.startsWith "s3-policy-" then
+        bucketPolicies := bucketPolicies ++ [(entityFromFilename fn "s3-policy-", raw)]
+      if fn.startsWith "s3-acl-" then
+        bucketAcls := bucketAcls ++ [(entityFromFilename fn "s3-acl-", raw)]
+      if getObj raw "CreateVolumePermissions" != .null && (getOptStr raw "SnapshotId").isSome then
+        snapshotPerms := snapshotPerms ++ [raw]
+        processed := processed + 1
+        continue
+      if (getArr raw "Snapshots").any (fun s => (getOptStr s "SnapshotId").isSome) then
+        snapshotLists := snapshotLists ++ [raw]
+        processed := processed + 1
+        continue
+      if fn.startsWith "cloudtrail-status-" then
+        if let some props := S3Access.trailStatusProperties raw then
+          trailStatuses := trailStatuses ++ [(entityFromFilename fn "cloudtrail-status-", props)]
+          processed := processed + 1
+          continue
+      let assets := extractFile entry.fileName raw accountId (formatUtc nowSecs)
       if assets.isEmpty then
         skipped := skipped + 1
       else
@@ -243,10 +391,6 @@ def main (args : List String) : IO UInt32 := do
 
   -- Merge enrichment assets by ID
   let merged := mergeAssets allAssets
-
-  if merged.isEmpty then
-    IO.eprintln s!"No assets extracted from {processed + skipped} files"
-    return 1
 
   -- Post-processing: a user or role with an attached customer-managed policy
   -- whose document is admin-equivalent (Allow * on *) has admin access, the
@@ -268,6 +412,91 @@ def main (args : List String) : IO UInt32 := do
         ])]))
       else none
   let merged := mergeAssets (merged ++ customAdminAssets)
+
+  -- Post-processing: a captured inline policy document (…:inline-policy/<owner>/<name>)
+  -- shows its user or role has inline policies, even when the name list wasn't captured.
+  let inlineOwners : List String := merged.filterMap fun a =>
+    if a.assetType != "aws_iam_policy" then none
+    else match a.id.splitOn ":inline-policy/" with
+      | [_, rest] => (rest.splitOn "/").head?
+      | _ => none
+  let inlineOwnerAssets : List ObsAsset := merged.filterMap fun a =>
+    if a.assetType != "aws_iam_user" && a.assetType != "aws_iam_role" then none
+    else match (a.id.splitOn "/").getLast? with
+      | some n => if inlineOwners.contains n then
+          some (awsAsset a.id a.assetType (Json.mkObj [("identity", Json.mkObj [
+            ("policies", Json.mkObj [("has_inline_policies", .bool true)])])]))
+        else none
+      | none => none
+  let merged := mergeAssets (merged ++ inlineOwnerAssets)
+
+  -- Post-processing: S3 access facts from each bucket's policy and ACL, after its PAB
+  let accessBuckets := (bucketPolicies.map (·.1) ++ bucketAcls.map (·.1)).eraseDups
+  let accessAssets : List ObsAsset := accessBuckets.map fun bucket =>
+    let id := "arn:aws:s3:::" ++ bucket
+    let storage := match merged.find? (·.id == id) with
+      | some a => getObj a.properties "storage"
+      | none => .null
+    let pab := getObj (getObj storage "controls") "public_access_block"
+    let rpb := (getOptBool pab "restrict_public_buckets").getD false
+    let ipa := (getOptBool pab "ignore_public_acls").getD false
+    let ownership := getOptStr (getObj storage "object_ownership") "rule"
+    awsAsset id "aws_s3_bucket" (S3Access.s3AccessProperties accountId
+      (bucketPolicies.lookup bucket) (bucketAcls.lookup bucket) rpb ipa ownership)
+  -- Post-processing: trail status joined to the trail by name (…:trail/<name>)
+  let trailAssets : List ObsAsset := trailStatuses.filterMap fun (name, props) =>
+    (merged.find? fun a => a.assetType == "aws_cloudtrail_trail" && a.id.endsWith (":trail/" ++ name)).map
+      fun t => awsAsset t.id t.assetType props
+  let snapshotAssets := snapshotLists.flatMap fun raw =>
+    transformEBSSnapshots raw accountId region snapshotPerms
+  let merged := mergeAssets (merged ++ accessAssets ++ trailAssets ++ snapshotAssets)
+
+  if merged.isEmpty then
+    IO.eprintln s!"No assets extracted from {processed + skipped} files"
+    return 1
+
+  -- Post-processing: managed policy versions → the users that attach the policy
+  -- (CTL.IAM.POLICY.VERSIONS.*). A non-default version is broader when it allows
+  -- an action the default version doesn't cover (wildcards understood). Only
+  -- actions are compared, not resources or conditions.
+  let jsonStrs (j : Json) : List String := match j with
+    | .arr a => a.toList.filterMap fun x => match x with | .str t => some t | _ => none
+    | _ => []
+  let policyVersionFacts : List (String × Nat × Bool) := merged.filterMap fun a =>
+    if a.assetType != "aws_iam_policy" then none
+    else
+      let pol := getObj (getObj a.properties "identity") "policy"
+      let versions := match getObj pol "versions" with
+        | .obj m => m.toArray.toList.map fun (p : String × Json) => p.2
+        | _ => []
+      let count := (getOptNat pol "version_count").getD versions.length
+      if versions.isEmpty && count == 0 then none
+      else
+        let defaultActs := (versions.filter fun v => getOptBool v "is_default" == some true).flatMap
+          fun v => jsonStrs (getObj v "actions")
+        let broader := versions.any fun v =>
+          getOptBool v "is_default" != some true &&
+          (jsonStrs (getObj v "actions")).any fun act =>
+            !Extract.Escalation.actionsMatch defaultActs [act]
+        (a.id.splitOn "/").getLast?.map fun name => (name, count, broader)
+  let versionAssets : List ObsAsset := merged.filterMap fun a =>
+    if a.assetType != "aws_iam_user" then none
+    else
+      let attached := (getArr (getObj a.properties "identity") "attached_policy_arns").filterMap fun j =>
+        match j with | Json.str t => (t.splitOn "/").getLast? | _ => none
+      let facts := policyVersionFacts.filter fun (n, _, _) => attached.contains n
+      if facts.isEmpty then none
+      else
+        let count : Nat := facts.foldl (fun (m : Nat) (f : String × Nat × Bool) => max m f.2.1) 0
+        let broader := facts.any fun (f : String × Nat × Bool) => f.2.2
+        some (awsAsset a.id "aws_iam_user" (Json.mkObj [("identity", Json.mkObj [
+          ("kind", .str "user"),
+          ("policy", Json.mkObj [
+            ("version_count", .num count),
+            ("has_broader_inactive_version", .bool broader)
+          ])
+        ])]))
+  let merged := mergeAssets (merged ++ versionAssets)
 
   -- Post-processing: compute escalation paths from user→policy→actions
   -- Collect actions from both managed policies (by ARN) and inline policies (by principal name in ARN)
@@ -397,8 +626,8 @@ def main (args : List String) : IO UInt32 := do
     return 1
 
   -- Write two snapshots (one hour apart, for duration-based controls)
-  let t1 := snapshotTime1
-  let t2 := snapshotTime2
+  let t1 := formatUtc nowSecs
+  let t2 := formatUtc (nowSecs + 3600)
 
   -- Ensure output directory exists
   IO.FS.createDirAll outputDir
@@ -406,8 +635,8 @@ def main (args : List String) : IO UInt32 := do
   let snap1 := buildSnapshot final t1
   let snap2 := buildSnapshot final t2
 
-  let path1 := s!"{outputDir}/2026-01-01T120000Z.json"
-  let path2 := s!"{outputDir}/2026-01-01T130000Z.json"
+  let path1 := s!"{outputDir}/{snapshotFileName t1}"
+  let path2 := s!"{outputDir}/{snapshotFileName t2}"
 
   IO.FS.writeFile path1 (snap1.pretty 2 ++ "\n")
   IO.FS.writeFile path2 (snap2.pretty 2 ++ "\n")

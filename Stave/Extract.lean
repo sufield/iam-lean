@@ -1,5 +1,8 @@
 import Stave.Extract.Asset
 import Stave.Extract.S3
+import Stave.Extract.S3Access
+import Stave.Extract.SNS
+import Stave.Extract.Cognito
 import Stave.Extract.CloudTrail
 import Stave.Extract.KMS
 import Stave.Extract.EC2

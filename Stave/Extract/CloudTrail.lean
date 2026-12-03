@@ -27,7 +27,8 @@ def transformCloudTrailTrails (raw : Json) : List ObsAsset :=
             ])
           ]),
           ("trail", Json.mkObj [
-            ("log_file_validation_enabled", .bool logValidation)
+            ("log_file_validation_enabled", .bool logValidation),
+            ("is_multi_region_trail", .bool multiRegion)
           ])
         ]))
 
