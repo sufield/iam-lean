@@ -20,7 +20,8 @@ Reads every .json file in <input-dir>, routes each to the appropriate
 extractor by filename pattern, merges enrichment assets by ID, and writes
 two obs.v0.1 snapshots (one hour apart) to <output-dir>. A file whose name
 isn't recognized is routed by its content when the response names its entity
-(`get-role`, `get-user`, `get-*-policy`, `opensearch describe-domain`).
+(`get-role`, `get-user`, `get-*-policy`, `opensearch describe-domain`,
+`cognito-idp describe-user-pool`).
 Responses that need another file are joined after merging: bucket policies
 and ACLs with the bucket's public access block, trail statuses with their
 trail, snapshot permissions with their snapshot.
@@ -159,6 +160,8 @@ def extractByContent (raw : Json) (accountId : String) : List ObsAsset :=
     (transformIAMInlinePolicy raw accountId).toList
   else if getObj raw "DomainStatus" != .null then
     (transformOpenSearchDomain raw).toList
+  else if (getOptStr (getObj raw "UserPool") "Arn").isSome then
+    (Cognito.transformUserPool raw).toList
   else []
 
 /-- Snapshot file name for a capture time: colons removed, `.json` added. -/
