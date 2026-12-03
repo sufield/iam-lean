@@ -128,7 +128,7 @@ def aclHasExternalGrant (acl : Json) : Bool :=
     wasn't captured are left out. `rpb` / `ipa` are RestrictPublicBuckets and
     IgnorePublicAcls; `ownership?` is the ObjectOwnership rule, when captured. -/
 def s3AccessProperties (accountId : String) (policy? acl? : Option Json)
-    (rpb ipa : Bool) (ownership? : Option String) : Json :=
+    (rpb ipa : Bool) (ownership? : Option String) (pabKnown : Bool := true) : Json :=
   let stmts := match policy? with
     | some p =>
       let doc := match getOptStr p "Policy" with
@@ -166,11 +166,13 @@ def s3AccessProperties (accountId : String) (policy? acl? : Option Json)
   let publicList := (polList && !rpb) || (aclList && !ipa)
   let publicWrite := writeViaResource || (aclWrite && !ipa)
   let b := fun (k : String) (v : Bool) => (k, Json.bool v)
-  let policyFields := if policy?.isNone then [] else [
+  -- Facts that depend on the PAB; left out when it couldn't be read.
+  let effectivePolicy := if policy?.isNone || !pabKnown then [] else [
     b "read_via_resource" readViaResource,
     b "write_via_resource" writeViaResource,
     b "public_read" readViaResource,
-    b "latent_public_read" (polRead && rpb),
+    b "latent_public_read" (polRead && rpb)]
+  let policyFields := if policy?.isNone then [] else effectivePolicy ++ [
     b "policy_is_effectively_public" (stmts.any isPublicAllow),
     b "has_wildcard_principal" (!wildcards.isEmpty),
     b "wildcard_principal_self_delegation_only" selfOnly,
@@ -179,7 +181,7 @@ def s3AccessProperties (accountId : String) (policy? acl? : Option Json)
     b "has_external_access" (!externals.isEmpty),
     b "has_service_principal_grant" (allows.any hasServicePrincipal),
     b "exposes_bucket_policy" (polGetPolicy && !rpb)]
-  let aclFields := if acl?.isNone then [] else [
+  let aclFields := if acl?.isNone || !pabKnown then [] else [
     b "acl_public_read" (aclReadAcp && !ipa),
     b "public_admin" (aclWriteAcp && !ipa),
     b "has_full_control_public" (aclGrantsExactly grants allUsersUri "FULL_CONTROL" && !ipa),
@@ -188,13 +190,13 @@ def s3AccessProperties (accountId : String) (policy? acl? : Option Json)
     b "authenticated_admin" (authWriteAcp && !ipa),
     b "has_full_control_authenticated" (aclGrantsExactly grants authUsersUri "FULL_CONTROL" && !ipa),
     b "has_external_acl_grant" (acl?.map aclHasExternalGrant |>.getD false)]
-  let bothFields := if policy?.isNone && acl?.isNone then [] else [
+  let bothFields := if (policy?.isNone && acl?.isNone) || !pabKnown then [] else [
     b "public_list" publicList,
     b "allows_anonymous_list" publicList,
     b "public_write" publicWrite,
     b "latent_public_list" (((polList && rpb) || (aclList && ipa)) && !publicList),
     b "is_public" (readViaResource || publicList || publicWrite)]
-  let aclBlock := if acl?.isNone then [] else
+  let aclBlock := if acl?.isNone || !pabKnown then [] else
     let canBePublic := match ownership? with
       | some rule => [b "objects_can_be_public" (rule != "BucketOwnerEnforced" && !ipa)]
       | none => []
@@ -264,9 +266,30 @@ private def publicGet : Json := Json.mkObj [("Effect", .str "Allow"), ("Principa
   getOptBool a "public_read" == none &&
   getOptBool m "public_list" == some false && getOptBool m "latent_public_list" == some true
 
+-- PAB unknown (denied): policy-only facts, nothing that depends on the PAB
+#guard
+  let a := access (s3AccessProperties "111111111111" (some (pol [publicGet])) none false false none false)
+  getOptBool a "public_read" == none && getOptBool a "policy_is_effectively_public" == some true &&
+  getOptBool a "public_list" == none
+
 -- Nothing captured: no access facts
 #guard getObj (s3AccessProperties "1" none none false false none) "storage" ==
   Json.mkObj [("access", Json.mkObj [])]
+
+/-- A captured response that records a denied call: `{"Error": {"Code": "AccessDenied"}}`
+    (the AWS CLI error code, written by the capture in place of a response). The
+    setting is unknown, which is different from `{}` (the setting doesn't exist). -/
+def isAccessDenied (raw : Json) : Bool :=
+  match getOptStr (getObj raw "Error") "Code" with
+  | some c => c == "AccessDenied" || c == "AccessDeniedException"
+  | none => false
+
+/-- Properties for a bucket whose security configuration couldn't be read. -/
+def unprovableBucket (bucket : String) : ObsAsset :=
+  awsAsset ("arn:aws:s3:::" ++ bucket) "aws_s3_bucket" (Json.mkObj [("safety_provable", .bool false)])
+
+#guard isAccessDenied (Json.mkObj [("Error", Json.mkObj [("Code", .str "AccessDenied")])])
+#guard !isAccessDenied (Json.mkObj [])
 
 -- Per-bucket configuration responses (bucket name from the file name).
 

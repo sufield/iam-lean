@@ -39,9 +39,11 @@ def transformEC2Volumes (raw : Json) (account : String) : List ObsAsset :=
 def transformEC2Instances (raw : Json) (account : String) : List ObsAsset :=
   (getArr raw "Reservations").flatMap fun reservation =>
     (getArr reservation "Instances").filterMap fun inst =>
+      -- Terminated instances stay listed for about an hour; they no longer exist.
+      let terminated := getOptStr (getObj inst "State") "Name" == some "terminated"
       match getOptStr inst "InstanceId" with
       | none => none
-      | some iid =>
+      | some iid => if terminated then none else
         let az := (getOptStr (getObj inst "Placement") "AvailabilityZone").getD ""
         let region := dropLast az
         let hasPublicIp := (getOptStr inst "PublicIpAddress").isSome
@@ -226,3 +228,11 @@ def transformEBSSnapshots (raw : Json) (account region : String) (perms : List J
     a.id == "arn:aws:ec2:us-east-1:1:snapshot/snap-1" && getOptBool c "is_public" == some true &&
     getOptBool (getObj c "ebs") "snapshot_shared" == some true
   | _ => false
+
+#guard
+  let inst := fun (id st : String) => Json.mkObj [("InstanceId", .str id),
+    ("State", Json.mkObj [("Name", .str st)]),
+    ("Placement", Json.mkObj [("AvailabilityZone", .str "us-east-1a")])]
+  let raw := Json.mkObj [("Reservations", Json.arr #[Json.mkObj [("Instances",
+    Json.arr #[inst "i-1" "running", inst "i-2" "terminated"])]])]
+  (transformEC2Instances raw "1").map (·.id) == ["arn:aws:ec2:us-east-1:1:instance/i-1"]

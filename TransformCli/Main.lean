@@ -18,7 +18,19 @@ Usage:
 
 Reads every .json file in <input-dir>, routes each to the appropriate
 extractor by filename pattern, merges enrichment assets by ID, and writes
-two obs.v0.1 snapshots (one hour apart) to <output-dir>.
+two obs.v0.1 snapshots (one hour apart) to <output-dir>. A file whose name
+isn't recognized is routed by its content when the response names its entity
+(`get-role`, `get-user`, `get-*-policy`, `opensearch describe-domain`).
+Responses that need another file are joined after merging: bucket policies
+and ACLs with the bucket's public access block, trail statuses with their
+trail, snapshot permissions with their snapshot.
+
+A per-bucket S3 file holding `{"Error": {"Code": "AccessDenied"}}` records a
+denied call: the setting is unknown, so the bucket gets `safety_provable:
+false` (`{}` means the setting doesn't exist).
+
+--region REGION (default us-east-1) is used for ARNs the responses don't carry
+(EBS snapshots).
 
 --now TIME sets the capture time of the first snapshot (YYYY-MM-DDTHH:MM:SSZ,
 default 2026-01-01T12:00:00Z); the second is one hour later. Each file is
@@ -82,6 +94,12 @@ private def entityFromFilename (filename pfx : String) : String :=
   if s.endsWith ".json" then
     String.ofList (s.toList.take (s.length - 5))
   else s
+
+/-- Per-bucket S3 capture file prefixes (`<prefix><bucket>.json`). -/
+def s3Prefixes : List String :=
+  ["s3-public-access-", "s3-policy-", "s3-acl-", "s3-encryption-", "s3-versioning-",
+   "s3-tags-", "s3-logging-", "s3-ownership-", "s3-lifecycle-", "s3-object-lock-",
+   "s3-website-", "s3-cors-"]
 
 /-- Capture times written into the two output snapshots (one hour apart, for
     duration-based controls). Access-key age is measured against the first. -/
@@ -353,6 +371,8 @@ def main (args : List String) : IO UInt32 := do
   let mut bucketPolicies : List (String × Json) := []
   let mut bucketAcls : List (String × Json) := []
   let mut trailStatuses : List (String × Json) := []
+  -- S3 configuration calls the capture recorded as AccessDenied: (file prefix, bucket)
+  let mut deniedBuckets : List (String × String) := []
   -- EBS snapshots (describe-snapshots) and their createVolumePermission attributes
   let mut snapshotLists : List Json := []
   let mut snapshotPerms : List Json := []
@@ -362,6 +382,14 @@ def main (args : List String) : IO UInt32 := do
     match Json.parse content with
     | .ok raw =>
       let fn := entry.fileName
+      -- A denied S3 configuration call: the bucket's safety can't be proven
+      if fn.startsWith "s3-" && S3Access.isAccessDenied raw then
+        if let some pfx := s3Prefixes.find? (fn.startsWith ·) then
+          let b := entityFromFilename fn pfx
+          deniedBuckets := deniedBuckets ++ [(pfx, b)]
+          allAssets := allAssets ++ [S3Access.unprovableBucket b]
+        processed := processed + 1
+        continue
       if fn.startsWith "s3-policy-" then
         bucketPolicies := bucketPolicies ++ [(entityFromFilename fn "s3-policy-", raw)]
       if fn.startsWith "s3-acl-" then
@@ -441,8 +469,9 @@ def main (args : List String) : IO UInt32 := do
     let rpb := (getOptBool pab "restrict_public_buckets").getD false
     let ipa := (getOptBool pab "ignore_public_acls").getD false
     let ownership := getOptStr (getObj storage "object_ownership") "rule"
+    let pabKnown := !deniedBuckets.contains ("s3-public-access-", bucket)
     awsAsset id "aws_s3_bucket" (S3Access.s3AccessProperties accountId
-      (bucketPolicies.lookup bucket) (bucketAcls.lookup bucket) rpb ipa ownership)
+      (bucketPolicies.lookup bucket) (bucketAcls.lookup bucket) rpb ipa ownership pabKnown)
   -- Post-processing: trail status joined to the trail by name (…:trail/<name>)
   let trailAssets : List ObsAsset := trailStatuses.filterMap fun (name, props) =>
     (merged.find? fun a => a.assetType == "aws_cloudtrail_trail" && a.id.endsWith (":trail/" ++ name)).map
