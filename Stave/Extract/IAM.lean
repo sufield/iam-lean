@@ -32,6 +32,46 @@ private def hasWildcardPrincipal (trustDoc : Json) : Bool :=
        | .ok arr => arr.toList.any fun j => j == Json.str "*"
        | .error _ => false)
 
+/-- Account ID named by an AWS principal string: `arn:aws:iam::ACCT:…` or a bare
+    12-digit account ID. `*` and malformed values give none. -/
+def principalAccount? (p : String) : Option String :=
+  if p.length == 12 && p.all Char.isDigit then some p
+  else match p.splitOn ":" with
+    | "arn" :: _ :: "iam" :: _ :: acct :: _ =>
+      if acct.length == 12 && acct.all Char.isDigit then some acct else none
+    | _ => none
+
+/-- AWS principals of a trust statement (`Principal.AWS`, string or list). -/
+private def awsPrincipals (stmt : Json) : List String :=
+  match getObj (getObj stmt "Principal") "AWS" with
+  | .str s => [s]
+  | .arr a => a.toList.filterMap fun j => match j with | .str s => some s | _ => none
+  | _ => []
+
+/-- The statement's Condition block names `sts:ExternalId` under any operator. -/
+private def requiresExternalId (stmt : Json) : Bool :=
+  match getObj stmt "Condition" with
+  | .obj ops => ops.toArray.any fun (_, cond) => match cond with
+    | .obj keys => keys.toArray.any fun (k, _) => k.toLower == "sts:externalid"
+    | _ => false
+  | _ => false
+
+/-- Cross-account trust facts for CTL.IAM.TRUST.EXTERNALID.001: an Allow statement
+    trusting a principal in another account (`ownAccount` is the role's own),
+    whether that principal is the account root, and whether it lacks an
+    `sts:ExternalId` condition. Returns (cross_account, root, without_external_id). -/
+def crossAccountTrust (trustDoc : Json) (ownAccount : String) : Bool × Bool × Bool :=
+  let stmts := (getArr trustDoc "Statement").filter fun st => getOptStr st "Effect" == some "Allow"
+  let foreign (st : Json) : List String := (awsPrincipals st).filter fun p =>
+    match principalAccount? p with
+    | some a => a != ownAccount
+    | none => false
+  let crossStmts := stmts.filter fun st => !(foreign st).isEmpty
+  let isRoot (p : String) : Bool := (principalAccount? p).isSome && (p.endsWith ":root" || p.all Char.isDigit)
+  let root := crossStmts.any fun st => (foreign st).any isRoot
+  let noExt := crossStmts.any fun st => !requiresExternalId st
+  (!crossStmts.isEmpty, root, noExt)
+
 def transformIAMRoles (raw : Json) : List ObsAsset :=
   (getArr raw "Roles").filterMap fun role =>
     match getOptStr role "RoleName", getOptStr role "Arn" with
@@ -41,13 +81,21 @@ def transformIAMRoles (raw : Json) : List ObsAsset :=
         let trustDoc := getObj role "AssumeRolePolicyDocument"
         let services := extractTrustedServices trustDoc
         let wildcardTrust := hasWildcardPrincipal trustDoc
+        let ownAccount := (principalAccount? arn).getD ""
+        let (crossAcct, rootPrincipal, noExternalId) := crossAccountTrust trustDoc ownAccount
         some (awsAsset arn "aws_iam_role"
           (Json.mkObj [("identity", Json.mkObj [
             ("kind", .str "role"),
             ("name", .str name),
             ("trusted_services", Json.arr (services.map Json.str).toArray),
             ("trust_policy", Json.mkObj [
-              ("has_wildcard_principal", .bool wildcardTrust)
+              ("has_wildcard_principal", .bool wildcardTrust),
+              ("has_cross_account_trust", .bool crossAcct),
+              ("principal_is_account_root", .bool rootPrincipal)
+            ]),
+            ("role", Json.mkObj [
+              ("cross_account_trust_without_external_id", .bool (crossAcct && noExternalId)),
+              ("principal_is_account_root", .bool rootPrincipal)
             ])
           ])]))
     | _, _ => none
@@ -315,3 +363,106 @@ def transformIAMInlinePolicy (raw : Json) (account : String) : Option ObsAsset :
 -- No RoleArn → none
 #guard (transformIAMRoleAttachedPolicies (Json.mkObj [])).isNone
 #guard (transformIAMRoleTags (Json.mkObj [])).isNone
+
+-- iam-access-keys: `aws iam list-access-keys --user-name U` → access key hygiene
+-- on the user asset. IAM user access keys never expire, so a user holding an
+-- active key has a credential without an expiry (CTL.IAM.CRED.EXPIRY.001).
+
+/-- Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's days_from_civil). -/
+def daysFromCivil (y m d : Int) : Int :=
+  let y := if m ≤ 2 then y - 1 else y
+  let era := (if y ≥ 0 then y else y - 399) / 400
+  let yoe := y - era * 400
+  let mp := (m + 9) % 12
+  let doy := (153 * mp + 2) / 5 + d - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+/-- Day number of an ISO-8601 timestamp's date part (`YYYY-MM-DD…`). -/
+def isoDay? (ts : String) : Option Int :=
+  match (ts.take 10).toString.splitOn "-" with
+  | [y, m, d] =>
+    match y.toNat?, m.toNat?, d.toNat? with
+    | some y, some m, some d =>
+      if m ≥ 1 && m ≤ 12 && d ≥ 1 && d ≤ 31 then some (daysFromCivil y m d) else none
+    | _, _, _ => none
+  | _ => none
+
+/-- Keys older than this many days are stale (CTL.IAM.CRED.ROTATION.001). -/
+def accessKeyMaxAgeDays : Int := 90
+
+/-- `userArn` comes from the caller (the file name), because the response
+    names the user only inside each key entry and not at all when there are
+    no keys. `asOf` is the snapshot's capture time: key age is measured
+    against it. -/
+def transformIAMUserAccessKeys (raw : Json) (userArn : String) (asOf : String) : Option ObsAsset :=
+  if userArn.isEmpty || (getObj raw "AccessKeyMetadata") == .null then none
+  else
+    let keys := getArr raw "AccessKeyMetadata"
+    let active := keys.filter fun k => getOptStr k "Status" == some "Active"
+    let now := isoDay? asOf
+    let ageDays (k : Json) : Option Int :=
+      match now, (getOptStr k "CreateDate").bind isoDay? with
+      | some n, some c => some (n - c)
+      | _, _ => none
+    let stale := active.any fun k => match ageDays k with
+      | some a => a > accessKeyMaxAgeDays
+      | none => false
+    let oldest := (active.filterMap ageDays).foldl max 0
+    let credentials := if active.isEmpty then [] else
+      [("credentials", Json.mkObj [("has_expiry", .bool false)])]
+    some (awsAsset userArn "aws_iam_user"
+      (Json.mkObj [("identity", Json.mkObj ([
+        ("kind", .str "user"),
+        ("access_keys", Json.mkObj [
+          ("total_count", .num keys.length),
+          ("active_count", .num active.length),
+          ("has_stale_key", .bool stale),
+          ("oldest_active_key_age_days", .num (Lean.JsonNumber.fromInt oldest))
+        ])
+      ] ++ credentials))]))
+
+#guard daysFromCivil 1970 1 1 == 0
+#guard daysFromCivil 2026 1 1 - daysFromCivil 2025 1 1 == 365
+#guard isoDay? "2026-12-02T15:27:23.984000+00:00" == some (daysFromCivil 2026 12 2)
+#guard isoDay? "not-a-date" == none
+
+-- Two active keys, one older than 90 days at capture time
+#guard
+  let k (date status : String) := Json.mkObj [("Status", .str status), ("CreateDate", .str date)]
+  let raw := Json.mkObj [("AccessKeyMetadata", Json.arr #[k "2025-06-01T00:00:00Z" "Active",
+    k "2025-12-30T00:00:00Z" "Active", k "2024-01-01T00:00:00Z" "Inactive"])]
+  match transformIAMUserAccessKeys raw "arn:aws:iam::1:user/u" "2026-01-01T12:00:00Z" with
+  | some a =>
+    let ak := getObj (getObj a.properties "identity") "access_keys"
+    getOptNat ak "active_count" == some 2 && getOptNat ak "total_count" == some 3 &&
+    getOptBool ak "has_stale_key" == some true &&
+    getOptBool (getObj (getObj a.properties "identity") "credentials") "has_expiry" == some false
+  | none => false
+
+-- No keys: counts are zero and no credential-expiry claim is made
+#guard
+  match transformIAMUserAccessKeys (Json.mkObj [("AccessKeyMetadata", Json.arr #[])]) "arn:aws:iam::1:user/u" "2026-01-01T12:00:00Z" with
+  | some a =>
+    getOptNat (getObj (getObj a.properties "identity") "access_keys") "active_count" == some 0 &&
+    getObj (getObj a.properties "identity") "credentials" == .null
+  | none => false
+
+-- Not a list-access-keys response
+#guard (transformIAMUserAccessKeys (Json.mkObj []) "arn:aws:iam::1:user/u" "2026-01-01T12:00:00Z").isNone
+
+-- Cross-account trust
+#guard principalAccount? "arn:aws:iam::999888777666:root" == some "999888777666"
+#guard principalAccount? "999888777666" == some "999888777666"
+#guard principalAccount? "*" == none
+
+#guard
+  let doc (cond : Json) := Json.mkObj [("Statement", Json.arr #[Json.mkObj [
+    ("Effect", .str "Allow"),
+    ("Principal", Json.mkObj [("AWS", .str "arn:aws:iam::999888777666:root")]),
+    ("Action", .str "sts:AssumeRole"), ("Condition", cond)]])]
+  crossAccountTrust (doc .null) "000000000000" == (true, true, true) &&
+  crossAccountTrust (doc (Json.mkObj [("StringEquals", Json.mkObj [("sts:ExternalId", .str "x")])])) "000000000000"
+    == (true, true, false) &&
+  -- same-account root is not cross-account
+  crossAccountTrust (doc .null) "999888777666" == (false, false, false)

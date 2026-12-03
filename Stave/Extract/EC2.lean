@@ -25,7 +25,7 @@ def transformEC2Volumes (raw : Json) (account : String) : List ObsAsset :=
         ("arn:aws:ec2:" ++ region ++ ":" ++ account ++ ":volume/" ++ vid)
         "aws_ebs_volume"
         (Json.mkObj [("compute", Json.mkObj [
-          ("kind", .str "volume"),
+          ("kind", .str "ebs_volume"),
           ("ebs", Json.mkObj [
             ("attached", .bool attached),
             ("is_error_state", .bool isError),

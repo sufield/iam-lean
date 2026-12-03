@@ -8,10 +8,10 @@ import Stave.Extract.VPC
 import Stave.Extract.Misc
 import Stave.Extract.Escalation
 
-/-! extract-cli — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
+/-! transform — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
 
 Usage:
-  extract-cli <input-dir> <output-dir> [--account-id ID] [--region REGION]
+  transform <input-dir> <output-dir> [--account-id ID] [--region REGION]
 
 Reads every .json file in <input-dir>, routes each to the appropriate
 extractor by filename pattern, merges enrichment assets by ID, and writes
@@ -73,6 +73,11 @@ private def entityFromFilename (filename pfx : String) : String :=
     String.ofList (s.toList.take (s.length - 5))
   else s
 
+/-- Capture times written into the two output snapshots (one hour apart, for
+    duration-based controls). Access-key age is measured against the first. -/
+def snapshotTime1 : String := "2026-01-01T12:00:00Z"
+def snapshotTime2 : String := "2026-01-01T13:00:00Z"
+
 /-- Route a filename to the appropriate extractor(s). Returns extracted assets. -/
 def extractFile (filename : String) (raw : Json) (accountId : String) : List ObsAsset :=
   -- S3
@@ -89,6 +94,8 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
     (transformS3Logging raw (entityFromFilename filename "s3-logging-")).toList
   else if filename.startsWith "s3-policy-" then
     (transformS3BucketPolicy raw (entityFromFilename filename "s3-policy-")).toList
+  else if filename.startsWith "s3-ownership-" then
+    (transformS3Ownership raw (entityFromFilename filename "s3-ownership-")).toList
   else if filename.startsWith "s3-lifecycle-" then
     (transformS3Lifecycle raw (entityFromFilename filename "s3-lifecycle-")).toList
   -- IAM
@@ -105,6 +112,25 @@ def extractFile (filename : String) (raw : Json) (accountId : String) : List Obs
   else if filename.startsWith "user-attached-" then
     let userName := entityFromFilename filename "user-attached-"
     (transformIAMUserAttachedPolicies raw ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName)).toList
+  -- Alternate capture names: iam-attached-policies-<user>, iam-inline-policies-<user>,
+  -- iam-attached-role-policies-<role>, iam-inline-role-policies-<role>
+  else if filename.startsWith "iam-attached-role-policies-" then
+    let roleName := entityFromFilename filename "iam-attached-role-policies-"
+    (transformIAMRoleAttachedPolicies raw ("arn:aws:iam::" ++ accountId ++ ":role/" ++ roleName)).toList
+  else if filename.startsWith "iam-inline-role-policies-" then
+    let roleName := entityFromFilename filename "iam-inline-role-policies-"
+    (transformIAMRoleInline raw ("arn:aws:iam::" ++ accountId ++ ":role/" ++ roleName)).toList
+  else if filename.startsWith "iam-attached-policies-" then
+    let userName := entityFromFilename filename "iam-attached-policies-"
+    (transformIAMUserAttachedPolicies raw ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName)).toList
+  else if filename.startsWith "iam-inline-policies-" then
+    let userName := entityFromFilename filename "iam-inline-policies-"
+    (transformIAMUserInline raw accountId ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName)).toList
+  -- Access keys: list-access-keys per user (iam-access-keys-<user> or user-access-keys-<user>)
+  else if filename.startsWith "iam-access-keys-" || filename.startsWith "user-access-keys-" then
+    let pfx := if filename.startsWith "iam-access-keys-" then "iam-access-keys-" else "user-access-keys-"
+    let userName := entityFromFilename filename pfx
+    (transformIAMUserAccessKeys raw ("arn:aws:iam::" ++ accountId ++ ":user/" ++ userName) snapshotTime1).toList
   else if filename.startsWith "role-inline-" then
     let roleName := entityFromFilename filename "role-inline-"
     (transformIAMRoleInline raw ("arn:aws:iam::" ++ accountId ++ ":role/" ++ roleName)).toList
@@ -178,7 +204,7 @@ def parseFlag (args : List String) (flag : String) (default : String) : String :
 def main (args : List String) : IO UInt32 := do
   let positional := args.filter (!·.startsWith "--")
   if positional.length < 2 then
-    IO.eprintln "Usage: extract-cli <input-dir> <output-dir> [--account-id ID] [--region REGION]"
+    IO.eprintln "Usage: transform <input-dir> <output-dir> [--account-id ID] [--region REGION]"
     IO.eprintln ""
     IO.eprintln "Converts raw AWS CLI JSON files to obs.v0.1 observations."
     IO.eprintln "Reads every .json file in <input-dir>, writes two snapshots to <output-dir>."
@@ -221,6 +247,27 @@ def main (args : List String) : IO UInt32 := do
   if merged.isEmpty then
     IO.eprintln s!"No assets extracted from {processed + skipped} files"
     return 1
+
+  -- Post-processing: a user or role with an attached customer-managed policy
+  -- whose document is admin-equivalent (Allow * on *) has admin access, the
+  -- same as one with AdministratorAccess. Matched by policy name, as below.
+  let adminPolicyNames : List String := merged.filterMap fun a =>
+    if a.assetType == "aws_iam_policy" &&
+       (getOptBool (getObj (getObj a.properties "identity") "policy") "is_admin").getD false then
+      (a.id.splitOn "/").getLast?
+    else none
+  let customAdminAssets : List ObsAsset := merged.filterMap fun a =>
+    if a.assetType != "aws_iam_user" && a.assetType != "aws_iam_role" then none
+    else
+      let attached := (getArr (getObj a.properties "identity") "attached_policy_arns").filterMap fun j =>
+        match j with | Json.str s => (s.splitOn "/").getLast? | _ => none
+      if attached.any (adminPolicyNames.contains ·) then
+        some (awsAsset a.id a.assetType (Json.mkObj [("identity", Json.mkObj [
+          ("is_admin_equivalent", .bool true),
+          ("policies", Json.mkObj [("has_admin_access", .bool true)])
+        ])]))
+      else none
+  let merged := mergeAssets (merged ++ customAdminAssets)
 
   -- Post-processing: compute escalation paths from user→policy→actions
   -- Collect actions from both managed policies (by ARN) and inline policies (by principal name in ARN)
@@ -350,8 +397,8 @@ def main (args : List String) : IO UInt32 := do
     return 1
 
   -- Write two snapshots (one hour apart, for duration-based controls)
-  let t1 := "2026-01-01T12:00:00Z"
-  let t2 := "2026-01-01T13:00:00Z"
+  let t1 := snapshotTime1
+  let t2 := snapshotTime2
 
   -- Ensure output directory exists
   IO.FS.createDirAll outputDir
