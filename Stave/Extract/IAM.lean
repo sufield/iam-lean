@@ -190,6 +190,20 @@ private def extractPolicyActions (stmts : List Json) : List String :=
       | Json.str s => [s]
       | _ => []
 
+private def strList (j : Json) : List String :=
+  match j with
+  | Json.str s => [s]
+  | Json.arr a => a.toList.filterMap fun j => match j with | Json.str s => some s | _ => none
+  | _ => []
+
+/-- An Allow statement grants an S3 action (`s3:…`, `s3:*` or `*`) on every bucket:
+`Resource` is `*` or an `arn:aws:s3:::*` wildcard. -/
+def grantsS3WildcardResource (stmts : List Json) : Bool :=
+  stmts.any fun stmt =>
+    getOptStr stmt "Effect" == some "Allow" &&
+    (strList (getObj stmt "Action")).any (fun a => a == "*" || (a.toLower.startsWith "s3:")) &&
+    (strList (getObj stmt "Resource")).any (fun r => r == "*" || r.startsWith "arn:aws:s3:::*")
+
 private def isAdminPolicy (stmts : List Json) : Bool :=
   stmts.any fun stmt =>
     let effect := (getOptStr stmt "Effect").getD ""
@@ -217,6 +231,7 @@ def transformManagedPolicyDoc (raw : Json) (accountId : String) (policyName : St
         ("kind", .str "policy"),
         ("policy", Json.mkObj [
           ("is_admin", .bool (isAdminPolicy stmts)),
+          ("grants_s3_wildcard_resource", .bool (grantsS3WildcardResource stmts)),
           ("actions", Json.arr (actions.map Json.str).toArray)
         ])
       ])]))
@@ -318,11 +333,23 @@ def transformIAMInlinePolicy (raw : Json) (account : String) : Option ObsAsset :
         ("kind", .str "policy"),
         ("policy", Json.mkObj [
           ("shadow_logic", shadowLogic),
+          ("grants_s3_wildcard_resource", .bool (grantsS3WildcardResource stmts)),
           ("actions", Json.arr (actions.map Json.str).toArray)
         ])
       ])]))
 
 -- Self-tests
+
+#guard grantsS3WildcardResource [Json.mkObj [("Effect", .str "Allow"),
+  ("Action", .str "s3:*"), ("Resource", .str "*")]]
+#guard grantsS3WildcardResource [Json.mkObj [("Effect", .str "Allow"),
+  ("Action", Json.arr #[.str "s3:GetObject"]), ("Resource", Json.arr #[.str "arn:aws:s3:::*/*"])]]
+#guard !grantsS3WildcardResource [Json.mkObj [("Effect", .str "Allow"),
+  ("Action", .str "s3:*"), ("Resource", .str "arn:aws:s3:::my-bucket/*")]]
+#guard !grantsS3WildcardResource [Json.mkObj [("Effect", .str "Allow"),
+  ("Action", .str "ec2:*"), ("Resource", .str "*")]]
+#guard !grantsS3WildcardResource [Json.mkObj [("Effect", .str "Deny"),
+  ("Action", .str "s3:*"), ("Resource", .str "*")]]
 
 #guard
   let raw := Json.mkObj [("Roles", Json.arr #[

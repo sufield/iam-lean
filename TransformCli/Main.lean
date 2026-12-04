@@ -21,7 +21,8 @@ extractor by filename pattern, merges enrichment assets by ID, and writes
 two obs.v0.1 snapshots (one hour apart) to <output-dir>. A file whose name
 isn't recognized is routed by its content when the response names its entity
 (`get-role`, `get-user`, `get-*-policy`, `opensearch describe-domain`,
-`cognito-idp describe-user-pool`).
+`cognito-idp describe-user-pool`,
+`cognito-identity describe-identity-pool` and `get-identity-pool-roles`).
 Responses that need another file are joined after merging: bucket policies
 and ACLs with the bucket's public access block, trail statuses with their
 trail, snapshot permissions with their snapshot.
@@ -162,6 +163,10 @@ def extractByContent (raw : Json) (accountId : String) : List ObsAsset :=
     (transformOpenSearchDomain raw).toList
   else if (getOptStr (getObj raw "UserPool") "Arn").isSome then
     (Cognito.transformUserPool raw).toList
+  else if (getOptBool raw "AllowUnauthenticatedIdentities").isSome then
+    (Cognito.transformIdentityPool raw accountId).toList
+  else if (getOptStr raw "IdentityPoolId").isSome && getObj raw "Roles" != .null then
+    (Cognito.transformIdentityPoolRoles raw accountId).toList
   else []
 
 /-- Snapshot file name for a capture time: colons removed, `.json` added. -/
@@ -583,8 +588,13 @@ def main (args : List String) : IO UInt32 := do
     else none
   let escalationAssets := Extract.Escalation.transformEscalation principals
 
-  -- Derive has_wildcard_s3_resource on user/role assets from policy actions+resource
-  -- A principal has wildcard S3 resource if any of its policies grants s3:* on Resource: *
+  -- Derive has_wildcard_s3_resource on user/role assets: any of the principal's
+  -- policies, inline or attached (matched by policy name, as above), grants an
+  -- S3 action on Resource "*" (grants_s3_wildcard_resource on the policy asset).
+  let s3WildcardPolicies : List String := merged.filterMap fun p =>
+    if p.assetType == "aws_iam_policy" &&
+       (getOptBool (getObj (getObj p.properties "identity") "policy") "grants_s3_wildcard_resource").getD false
+    then some p.id else none
   let wildcardS3Assets : List ObsAsset := merged.filterMap fun a =>
     if a.assetType == "aws_iam_user" || a.assetType == "aws_iam_role" then
       let kind := if a.assetType == "aws_iam_user" then "user" else "role"
@@ -594,19 +604,13 @@ def main (args : List String) : IO UInt32 := do
         | none => match (a.id.splitOn "/").getLast? with
           | some n => n
           | none => ""
-      -- Check inline policies for s3:* + Resource: *
-      let hasWildcard := merged.any fun p =>
-        if p.assetType != "aws_iam_policy" then false
-        else
-          let ownerMatch := match (p.id.splitOn ":inline-policy/") with
-            | [_, rest] => (rest.splitOn "/").head? == some principalName
-            | _ => false
-          if !ownerMatch then false
-          else
-            let policy := getObj (getObj p.properties "identity") "policy"
-            let actions := (getArr policy "actions").filterMap fun j =>
-              match j with | .str s => some s | _ => none
-            actions.any fun act => act == "s3:*" || act == "*"
+      let lastSeg (arn : String) : String := match (arn.splitOn "/").getLast? with | some n => n | none => arn
+      let attachedNames := (getArr identity "attached_policy_arns").filterMap fun j =>
+        match j with | Json.str s => some (lastSeg s) | _ => none
+      let hasWildcard := s3WildcardPolicies.any fun pid =>
+        match pid.splitOn ":inline-policy/" with
+        | [_, rest] => (rest.splitOn "/").head? == some principalName
+        | _ => attachedNames.contains (lastSeg pid)
       if hasWildcard then
         some (awsAsset a.id a.assetType
           (Json.mkObj [("identity", Json.mkObj [
@@ -648,7 +652,24 @@ def main (args : List String) : IO UInt32 := do
             ])])]))
         else none
 
-  let final := mergeAssets (merged ++ escalationAssets ++ wildcardS3Assets ++ groupAdminAssets)
+  -- Post-processing: an identity pool's role facts, from the actions its
+  -- authenticated and unauthenticated roles allow (inline and attached).
+  let roleActions (arn : String) : Option (List String) :=
+    if merged.any (fun r => r.assetType == "aws_iam_role" && r.id == arn) then
+      some ((principals.find? (·.arn == arn)).map (·.effectiveActions) |>.getD [])
+    else none
+  let adminRolesExist := merged.any fun r => r.assetType == "aws_iam_role" &&
+    (getOptBool (getObj r.properties "identity") "is_admin_equivalent").getD false
+  let identityPoolAssets : List ObsAsset := merged.filterMap fun a =>
+    if a.assetType != "aws_cognito_identity_pool" then none
+    else
+      let c := getObj (getObj a.properties "identity") "cognito"
+      let facts := Cognito.roleFacts ((getOptStr c "authenticated_role_arn").bind roleActions)
+        ((getOptStr c "unauthenticated_role_arn").bind roleActions) adminRolesExist
+      if facts.isEmpty then none
+      else some (awsAsset a.id a.assetType (Json.mkObj [("identity", Json.mkObj [
+        ("cognito", Json.mkObj facts)])]))
+  let final := mergeAssets (merged ++ escalationAssets ++ wildcardS3Assets ++ groupAdminAssets ++ identityPoolAssets)
   let invalid := final.filter (!·.structurallyValid)
   if !invalid.isEmpty then
     IO.eprintln s!"Validation failed: {invalid.length} invalid asset(s)"
