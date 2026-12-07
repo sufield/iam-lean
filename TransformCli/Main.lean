@@ -10,6 +10,7 @@ import Stave.Extract.RDS
 import Stave.Extract.VPC
 import Stave.Extract.Misc
 import Stave.Extract.Escalation
+import Stave.Extract.Platform
 
 /-! transform — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
 
@@ -181,7 +182,8 @@ def snapshotFileName (ts : String) : String := (ts.replace ":" "") ++ ".json"
 #guard snapshotFileName "2026-01-10T00:00:00Z" == "2026-01-10T000000Z.json"
 
 /-- Route a filename to the appropriate extractor(s). Returns extracted assets. -/
-def extractFile (filename : String) (raw : Json) (accountId : String) (now : String := defaultNow) : List ObsAsset :=
+def extractFile (filename : String) (raw : Json) (accountId : String) (now : String := defaultNow)
+    (region : String := "us-east-1") : List ObsAsset :=
   -- S3
   if filename == "s3_buckets.json" then transformS3Buckets raw
   else if filename.startsWith "s3-encryption-" then
@@ -273,27 +275,28 @@ def extractFile (filename : String) (raw : Json) (accountId : String) (now : Str
     let policyName := entityFromFilename filename "policy-doc-"
     (transformManagedPolicyDoc raw accountId policyName).toList
   -- EC2
-  else if filename == "ec2_volumes.json" || filename == "ebs_volumes.json" then transformEC2Volumes raw accountId
+  else if filename == "ec2_volumes.json" || filename == "ebs_volumes.json" then
+    transformEC2Volumes raw accountId ++ transformInstanceEbsEncryption raw accountId
   -- SNS: get-topic-attributes (sns-attributes-<topic>.json)
   -- Cognito: describe-user-pool (cognito-pool-<id>.json)
   else if filename.startsWith "cognito-pool-" then
     (Cognito.transformUserPool raw).toList
   else if filename.startsWith "sns-attributes-" then
     (SNS.transformSNSTopicAttributes raw accountId).toList
-  else if filename == "ec2_instances.json" then transformEC2Instances raw accountId
+  else if filename == "ec2_instances.json" then transformEC2Instances raw accountId ++ transformInstanceExtras raw accountId
   else if filename == "ec2_security_groups.json" then transformEC2SecurityGroups raw
   else if filename.startsWith "sg-rules-" then
     let sgId := entityFromFilename filename "sg-rules-"
-    let sgArn := "arn:aws:ec2:us-east-1:" ++ accountId ++ ":security-group/" ++ sgId
+    let sgArn := "arn:aws:ec2:" ++ region ++ ":" ++ accountId ++ ":security-group/" ++ sgId
     (transformEC2SGRules raw sgArn).toList
   -- KMS
   else if filename == "kms_keys.json" then transformKMSKeys raw
   else if filename.startsWith "kms-rotation-" then
     let keyId := entityFromFilename filename "kms-rotation-"
-    (transformKMSKeyRotation raw ("arn:aws:kms:us-east-1:" ++ accountId ++ ":key/" ++ keyId)).toList
+    (transformKMSKeyRotation raw ("arn:aws:kms:" ++ region ++ ":" ++ accountId ++ ":key/" ++ keyId)).toList
   else if filename.startsWith "kms-key-" then
     let keyId := entityFromFilename filename "kms-key-"
-    let keyArn := "arn:aws:kms:us-east-1:" ++ accountId ++ ":key/" ++ keyId
+    let keyArn := "arn:aws:kms:" ++ region ++ ":" ++ accountId ++ ":key/" ++ keyId
     -- kms-key-* can be describe-key (KeyMetadata) or get-key-policy (Policy)
     let describeAssets := (transformKMSDescribeKey raw).toList
     let policyAssets := (transformKMSKeyPolicy raw keyArn).toList
@@ -304,15 +307,31 @@ def extractFile (filename : String) (raw : Json) (accountId : String) (now : Str
   else if filename == "rds_instances.json" then transformRDSInstances raw accountId
   else if filename.startsWith "rds-instance-" then transformRDSInstances raw accountId
   -- VPC
-  else if filename == "vpc_flow_logs.json" then transformVPCFlowLogs raw accountId
-  else if filename.startsWith "flow-logs-" then transformVPCFlowLogs raw accountId
+  else if filename == "vpc_flow_logs.json" then transformVPCFlowLogs raw accountId region
+  else if filename.startsWith "flow-logs-" then transformVPCFlowLogs raw accountId region
+  else if filename == "ec2_vpcs.json" then transformVPCs raw accountId region
+  else if filename == "ec2_subnets.json" then transformSubnets raw
+  else if filename.startsWith "ec2-user-data-" then (transformEC2UserData raw accountId region).toList
+  -- ECR, EKS, Classic ELB, Neptune
+  else if filename == "ecr_repositories.json" then transformECRRepositories raw
+  else if filename.startsWith "ecr-policy-" then
+    [transformECRPolicy raw (entityFromFilename filename "ecr-policy-") accountId region]
+  else if filename.startsWith "eks-cluster-" then (transformEKSCluster raw).toList
+  else if filename == "elb_load_balancers.json" then transformClassicELBs raw accountId region
+  else if filename.startsWith "elb-attributes-" then
+    (transformClassicELBAttributes raw (entityFromFilename filename "elb-attributes-") accountId region).toList
+  else if filename == "neptune_clusters.json" then transformNeptuneClusters raw
   -- CloudFormation
   else if filename == "cfn_stacks.json" then transformCloudFormationStacks raw
   -- CloudWatch / Config / Lambda / OpenSearch
   else if filename == "cloudwatch_alarms.json" then transformCloudWatchAlarms raw
   else if filename == "config_recorders.json" then transformConfigRecorders raw accountId
-  else if filename.startsWith "es_domain_" then (transformOpenSearchDomain raw).toList
-  else if filename == "lambda_functions.json" then transformLambdaFunctions raw
+  else if filename.startsWith "es_domain_" then (transformOpenSearchDomain raw).toList ++ (transformSearchDomainExtras raw).toList
+  else if filename == "lambda_functions.json" then transformLambdaFunctions raw ++ transformLambdaEnv raw ++ transformLambdaExtras raw
+  else if filename.startsWith "lambda-concurrency-" then
+    [transformLambdaConcurrency raw (entityFromFilename filename "lambda-concurrency-") accountId region]
+  else if filename.startsWith "lambda-policy-" then
+    [transformLambdaPolicy raw (entityFromFilename filename "lambda-policy-") accountId region]
   -- Unrecognized name: route by content (get-role, get-user, get-*-policy,
   -- describe-domain responses name their entity), otherwise skip
   else extractByContent raw accountId
@@ -384,6 +403,8 @@ def main (args : List String) : IO UInt32 := do
   -- EBS snapshots (describe-snapshots) and their createVolumePermission attributes
   let mut snapshotLists : List Json := []
   let mut snapshotPerms : List Json := []
+  -- Whether describe-flow-logs was captured: then a VPC it doesn't list has none.
+  let mut sawFlowLogs := false
 
   for entry in jsonFiles do
     let content ← IO.FS.readFile entry.path
@@ -415,7 +436,8 @@ def main (args : List String) : IO UInt32 := do
           trailStatuses := trailStatuses ++ [(entityFromFilename fn "cloudtrail-status-", props)]
           processed := processed + 1
           continue
-      let assets := extractFile entry.fileName raw accountId (formatUtc nowSecs)
+      if fn == "vpc_flow_logs.json" || fn.startsWith "flow-logs-" then sawFlowLogs := true
+      let assets := extractFile entry.fileName raw accountId (formatUtc nowSecs) region
       if assets.isEmpty then
         skipped := skipped + 1
       else
@@ -427,6 +449,15 @@ def main (args : List String) : IO UInt32 := do
 
   -- Merge enrichment assets by ID
   let merged := mergeAssets allAssets
+
+  -- Post-processing: with describe-flow-logs captured, a VPC it doesn't list has no flow log.
+  let noFlowLog : List ObsAsset := if !sawFlowLogs then [] else merged.filterMap fun a =>
+    if a.assetType == "aws_vpc" && getObj (getObj a.properties "network") "flow_log" == .null then
+      some (awsAsset a.id a.assetType (Json.mkObj [("network", Json.mkObj [
+        ("flow_log", Json.mkObj [("enabled", .bool false), ("encrypted", .bool false)]),
+        ("flowlog", Json.mkObj [("is_active", .bool false), ("captures_all", .bool false)])])]))
+    else none
+  let merged := mergeAssets (merged ++ noFlowLog)
 
   -- Post-processing: a user or role with an attached customer-managed policy
   -- whose document is admin-equivalent (Allow * on *) has admin access, the

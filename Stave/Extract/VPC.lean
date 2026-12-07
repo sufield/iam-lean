@@ -8,7 +8,7 @@ open Lean (Json)
 -- vpc-flow-logs.jq: .FlowLogs[] grouped by ResourceId → one aws_vpc per VPC
 -- Each VPC gets a single asset with flow_log.enabled derived from whether
 -- any active flow log exists for that resource.
-def transformVPCFlowLogs (raw : Json) (accountId : String) : List ObsAsset :=
+def transformVPCFlowLogs (raw : Json) (accountId : String) (defaultRegion : String := "us-east-1") : List ObsAsset :=
   let flowLogs := getArr raw "FlowLogs"
   -- Group by ResourceId (VPC ID)
   let resourceIds := (flowLogs.filterMap fun fl => getOptStr fl "ResourceId").eraseDups
@@ -28,7 +28,7 @@ def transformVPCFlowLogs (raw : Json) (accountId : String) : List ObsAsset :=
         dest == "cloud-watch-logs"
       let region := match (vpcFlowLogs.head?.bind fun fl => getOptStr fl "Region") with
         | some r => r
-        | none => "us-east-1"
+        | none => defaultRegion
       let arn := "arn:aws:ec2:" ++ region ++ ":" ++ accountId ++ ":vpc/" ++ vpcId
       some (awsAsset arn "aws_vpc"
         (Json.mkObj [("network", Json.mkObj [

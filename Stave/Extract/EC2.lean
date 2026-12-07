@@ -30,7 +30,10 @@ def transformEC2Volumes (raw : Json) (account : String) : List ObsAsset :=
             ("attached", .bool attached),
             ("is_error_state", .bool isError),
             ("is_gp2", .bool isGp2),
-            ("encrypted", .bool encrypted)
+            ("encrypted", .bool encrypted),
+            -- a customer-managed key: any KMS key other than the aws/ebs default alias
+            ("uses_cmk", .bool (encrypted && match getOptStr vol "KmsKeyId" with
+              | some k => !(k.splitOn "alias/aws/").length > 1 | none => false))
           ])
         ])]))
     | _, _ => none
@@ -104,10 +107,18 @@ def transformEC2SecurityGroups (raw : Json) : List ObsAsset :=
       let hasUnrestrictedIngress := perms.any fun r =>
         let proto := (getOptStr r "IpProtocol").getD ""
         (proto == "tcp" || proto == "udp" || proto == "-1") && isInternet r
+      let isDefault := getOptStr sg "GroupName" == some "default"
+      let hasRules := !perms.isEmpty || !(getArr sg "IpPermissionsEgress").isEmpty
       some (awsAsset arn "aws_ec2_security_group"
-        (Json.mkObj [("network", Json.mkObj [
+        (Json.mkObj [("compute", Json.mkObj [
+          ("kind", .str "security_group"),
+          ("is_default", .bool isDefault),
+          ("rules_empty", .bool !hasRules)]),
+         ("network", Json.mkObj [
           ("kind", .str "security_group"),
           ("security_group", Json.mkObj [
+            ("is_default", .bool isDefault),
+            ("has_rules", .bool hasRules),
             ("has_broad_port_range", .bool hasBroadPortRange),
             ("high_risk_ports_exposed", .bool highRiskExposed),
             ("icmp_all_types_from_internet", .bool icmpAll),

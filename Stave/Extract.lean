@@ -13,3 +13,4 @@ import Stave.Extract.CrossEnv
 import Stave.Extract.Escalation
 import Stave.Extract.Exfiltration
 import Stave.Extract.Reachability
+import Stave.Extract.Platform

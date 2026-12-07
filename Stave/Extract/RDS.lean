@@ -25,6 +25,8 @@ def transformRDSInstances (raw : Json) (accountId : String) : List ObsAsset :=
       let perfInsights := getObj db "PerformanceInsightsEnabled"
       let perfEnabled := match perfInsights with | .bool b => b | _ => false
       let dbName := (getOptStr db "DBInstanceIdentifier").getD ""
+      let logExports : List String := (getArr db "EnabledCloudwatchLogsExports").filterMap fun j =>
+        match j with | Json.str s => some s | _ => none
       some (awsAsset arn "aws_rds_instance"
         (Json.mkObj [("database", Json.mkObj [
           ("kind", .str "instance"),
@@ -51,6 +53,10 @@ def transformRDSInstances (raw : Json) (accountId : String) : List ObsAsset :=
           ("enhanced_monitoring_enabled", .bool (enhancedMonitoring > 0)),
           ("performance_insights", Json.mkObj [
             ("enabled", .bool perfEnabled)
+          ]),
+          ("logging", Json.mkObj [
+            ("log_exports_configured", .bool !logExports.isEmpty),
+            ("audit_log_enabled", .bool (logExports.contains "audit"))
           ])
         ])]))
 
