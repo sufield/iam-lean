@@ -405,6 +405,10 @@ def main (args : List String) : IO UInt32 := do
   let mut snapshotPerms : List Json := []
   -- Whether describe-flow-logs was captured: then a VPC it doesn't list has none.
   let mut sawFlowLogs := false
+  -- Raw lists for joining a role's facts onto what runs as it (Lambda, EC2).
+  let mut lambdaLists : List Json := []
+  let mut instanceLists : List Json := []
+  let mut profileLists : List Json := []
 
   for entry in jsonFiles do
     let content ← IO.FS.readFile entry.path
@@ -437,6 +441,9 @@ def main (args : List String) : IO UInt32 := do
           processed := processed + 1
           continue
       if fn == "vpc_flow_logs.json" || fn.startsWith "flow-logs-" then sawFlowLogs := true
+      if fn == "lambda_functions.json" then lambdaLists := lambdaLists ++ [raw]
+      if fn == "ec2_instances.json" then instanceLists := instanceLists ++ [raw]
+      if fn == "iam_instance_profiles.json" then profileLists := profileLists ++ [raw]
       let assets := extractFile entry.fileName raw accountId (formatUtc nowSecs) region
       if assets.isEmpty then
         skipped := skipped + 1
@@ -496,6 +503,37 @@ def main (args : List String) : IO UInt32 := do
         else none
       | none => none
   let merged := mergeAssets (merged ++ inlineOwnerAssets)
+
+  -- Post-processing: a Lambda function's execution role and an instance's
+  -- profile role are over-privileged when the role is admin-equivalent; an
+  -- admin-equivalent role can also pass any role (iam:PassRole on *).
+  let roleIsAdmin (roleArn : String) : Option Bool :=
+    (merged.find? fun a => a.assetType == "aws_iam_role" && a.id == roleArn).map fun a =>
+      let ident := getObj a.properties "identity"
+      (getOptBool ident "is_admin_equivalent").getD false ||
+        (getOptBool (getObj ident "policies") "has_admin_access").getD false
+  let lambdaRoleAssets : List ObsAsset := lambdaLists.flatMap fun raw =>
+    (getArr raw "Functions").filterMap fun f =>
+      match getOptStr f "FunctionArn", getOptStr f "Role" with
+      | some fnArn, some roleArn => (roleIsAdmin roleArn).map fun admin =>
+          awsAsset fnArn "aws_lambda_function" (Json.mkObj [("compute", Json.mkObj [
+            ("execution_role", Json.mkObj [("arn", .str roleArn),
+              ("is_overprivileged", .bool admin), ("has_wildcard_passrole", .bool admin)])])])
+      | _, _ => none
+  let profileRole (profileArn : String) : Option String :=
+    profileLists.findSome? fun raw => (getArr raw "InstanceProfiles").findSome? fun p =>
+      if getOptStr p "Arn" == some profileArn then
+        (getArr p "Roles").head?.bind (getOptStr · "Arn") else none
+  let instanceRoleAssets : List ObsAsset := instanceLists.flatMap fun raw =>
+    (getArr raw "Reservations").flatMap fun r => (getArr r "Instances").filterMap fun i =>
+      match getOptStr i "InstanceId", getOptStr (getObj i "IamInstanceProfile") "Arn" with
+      | some iid, some profArn =>
+        (profileRole profArn).bind fun roleArn => (roleIsAdmin roleArn).map fun admin =>
+          awsAsset ("arn:aws:ec2:" ++ region ++ ":" ++ accountId ++ ":instance/" ++ iid) "aws_ec2_instance"
+            (Json.mkObj [("compute", Json.mkObj [("instance_profile", Json.mkObj [
+              ("arn", .str profArn), ("role_arn", .str roleArn), ("is_overprivileged", .bool admin)])])])
+      | _, _ => none
+  let merged := mergeAssets (merged ++ lambdaRoleAssets ++ instanceRoleAssets)
 
   -- Post-processing: S3 access facts from each bucket's policy and ACL, after its PAB
   let accessBuckets := (bucketPolicies.map (·.1) ++ bucketAcls.map (·.1)).eraseDups
