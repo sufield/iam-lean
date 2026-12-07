@@ -29,7 +29,7 @@ def transformRDSInstances (raw : Json) (accountId : String) : List ObsAsset :=
         match j with | Json.str s => some s | _ => none
       some (awsAsset arn "aws_rds_instance"
         (Json.mkObj [("database", Json.mkObj [
-          ("kind", .str "instance"),
+          ("kind", .str "rds_instance"),
           ("name", .str dbName),
           ("engine", .str engine),
           ("engine_version", Json.mkObj [
