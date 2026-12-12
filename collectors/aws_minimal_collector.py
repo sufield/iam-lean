@@ -106,15 +106,26 @@ def map_s3(sess, account_id):
             log = False
         # Bucket policy: in-transit enforcement and what it grants to anyone.
         in_transit, pol_actions = False, set()
+        # Any Allow with Action "*"/"s3:*", for any principal. None (left
+        # out, so Stave reports indeterminate) when the policy can't be read.
+        wildcard_action = False
         try:
             pol = s3.get_bucket_policy(Bucket=name)["Policy"]
-            for st in json.loads(pol).get("Statement", []):
+            stmts = json.loads(pol).get("Statement", [])
+            for st in [stmts] if isinstance(stmts, dict) else stmts:
                 cond = st.get("Condition", {}).get("Bool", {})
                 if st.get("Effect") == "Deny" and cond.get("aws:SecureTransport") == "false":
                     in_transit = True
+                acts = st.get("Action", [])
+                acts = [acts] if isinstance(acts, str) else acts
+                if st.get("Effect") == "Allow" and any(a == "*" or a.lower() == "s3:*" for a in acts):
+                    wildcard_action = True
             pol_actions = _public_policy_actions(pol)
-        except ClientError:
-            pass
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "NoSuchBucketPolicy":
+                wildcard_action = None
+        except ValueError:
+            wildcard_action = None
         # Bucket ACL: grants to all users (anonymous) or any AWS account.
         acl_all, acl_auth = set(), set()
         try:
@@ -169,6 +180,8 @@ def map_s3(sess, account_id):
         }
         if algorithm:
             storage["encryption"]["algorithm"] = algorithm
+        if wildcard_action is not None:
+            storage["access"]["policy_grants_wildcard_action"] = wildcard_action
         out.append(asset(f"arn:aws:s3:::{name}", "aws_s3_bucket", {"storage": storage}))
     return out
 
