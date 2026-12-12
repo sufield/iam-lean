@@ -57,21 +57,45 @@ def map_password_policy(sess, account_id):
         }})]
 
 
+ALL_USERS = "http://acs.amazonaws.com/groups/global/AllUsers"
+AUTH_USERS = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
+READ_ACTIONS = {"s3:getobject", "s3:getobjectversion", "s3:*", "*"}
+LIST_ACTIONS = {"s3:listbucket", "s3:listbucketversions", "s3:*", "*"}
+WRITE_ACTIONS = {"s3:putobject", "s3:deleteobject", "s3:*", "*"}
+
+
+def _public_policy_actions(policy_json):
+    """Lower-cased actions that Allow statements grant to Principal "*"
+    without a Condition (a condition may scope the grant; not public)."""
+    actions = set()
+    for st in json.loads(policy_json).get("Statement", []):
+        princ = st.get("Principal", {})
+        anyone = princ == "*" or (isinstance(princ, dict) and princ.get("AWS") in ("*", ["*"]))
+        if st.get("Effect") == "Allow" and anyone and not st.get("Condition"):
+            acts = st.get("Action", [])
+            actions.update(a.lower() for a in ([acts] if isinstance(acts, str) else acts))
+    return actions
+
+
 def map_s3(sess, account_id):
     s3 = sess.client("s3")
     out = []
     for b in s3.list_buckets().get("Buckets", []):
         name = b["Name"]
-        enc = True
         try:
-            s3.get_bucket_encryption(Bucket=name)
-        except ClientError:
-            enc = False
+            rules = s3.get_bucket_encryption(Bucket=name)["ServerSideEncryptionConfiguration"]["Rules"]
+            algorithm = rules[0]["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"]
+            enc = True
+        except (ClientError, KeyError, IndexError):
+            enc, algorithm = False, None
         try:
             pab = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
-            bpa = all(pab.values())
         except ClientError:
-            bpa = False
+            pab = {}  # no bucket-level block configured
+        block_acls = pab.get("BlockPublicAcls", False)
+        ignore_acls = pab.get("IgnorePublicAcls", False)
+        block_policy = pab.get("BlockPublicPolicy", False)
+        restrict = pab.get("RestrictPublicBuckets", False)
         try:
             ver = s3.get_bucket_versioning(Bucket=name).get("Status") == "Enabled"
         except ClientError:
@@ -80,67 +104,110 @@ def map_s3(sess, account_id):
             log = "LoggingEnabled" in s3.get_bucket_logging(Bucket=name)
         except ClientError:
             log = False
-        # In-transit enforcement: bucket policy denies non-SSL requests
-        in_transit = False
+        # Bucket policy: in-transit enforcement and what it grants to anyone.
+        in_transit, pol_actions = False, set()
         try:
-            pol = s3.get_bucket_policy(Bucket=name)
-            import json as _json
-            stmts = _json.loads(pol["Policy"]).get("Statement", [])
-            for st in stmts:
+            pol = s3.get_bucket_policy(Bucket=name)["Policy"]
+            for st in json.loads(pol).get("Statement", []):
                 cond = st.get("Condition", {}).get("Bool", {})
                 if st.get("Effect") == "Deny" and cond.get("aws:SecureTransport") == "false":
                     in_transit = True
+            pol_actions = _public_policy_actions(pol)
         except ClientError:
             pass
-        # Public read access: bucket policy grants Principal:* read actions
-        public_read = False
+        # Bucket ACL: grants to all users (anonymous) or any AWS account.
+        acl_all, acl_auth = set(), set()
         try:
-            pol = s3.get_bucket_policy(Bucket=name)
-            import json as _json
-            stmts = _json.loads(pol["Policy"]).get("Statement", [])
-            for st in stmts:
-                princ = st.get("Principal", {})
-                if st.get("Effect") == "Allow" and (princ == "*" or (isinstance(princ, dict) and princ.get("AWS") == "*")):
-                    public_read = True
+            for g in s3.get_bucket_acl(Bucket=name).get("Grants", []):
+                uri = g.get("Grantee", {}).get("URI")
+                if uri == ALL_USERS:
+                    acl_all.add(g["Permission"])
+                elif uri == AUTH_USERS:
+                    acl_auth.add(g["Permission"])
         except ClientError:
             pass
-        out.append(asset(
-            f"arn:aws:s3:::{name}", "aws_s3_bucket",
-            {"storage": {
-                "kind": "bucket",
-                "name": name,
-                "versioning": {"enabled": ver},
-                "logging": {"enabled": log},
-                "encryption": {"in_transit_enforced": in_transit},
-                "access": {"public_read": public_read},
-            }}))
+        # Bucket ACL READ lets anyone list the bucket; WRITE lets them write.
+        acl_list = bool(acl_all & {"READ", "FULL_CONTROL"})
+        acl_write = bool(acl_all & {"WRITE", "FULL_CONTROL"})
+        pol_read = bool(pol_actions & READ_ACTIONS)
+        pol_list = bool(pol_actions & LIST_ACTIONS)
+        pol_write = bool(pol_actions & WRITE_ACTIONS)
+        # Effective access as AWS applies it: IgnorePublicAcls voids ACL
+        # grants, RestrictPublicBuckets voids public policy grants.
+        acls_count, policy_counts = not ignore_acls, not restrict
+        public_read = pol_read and policy_counts
+        public_list = (acl_list and acls_count) or (pol_list and policy_counts)
+        public_write = (acl_write and acls_count) or (pol_write and policy_counts)
+        fully_blocked = all((block_acls, ignore_acls, block_policy, restrict))
+        storage = {
+            "kind": "bucket",
+            "name": name,
+            "versioning": {"enabled": ver},
+            "logging": {"enabled": log},
+            "encryption": {"in_transit_enforced": in_transit, "at_rest_enabled": enc},
+            "controls": {
+                "public_access_block": {
+                    "block_public_acls": block_acls,
+                    "ignore_public_acls": ignore_acls,
+                    "block_public_policy": block_policy,
+                    "restrict_public_buckets": restrict,
+                },
+                "public_access_fully_blocked": fully_blocked,
+            },
+            # read_via_identity / list_via_identity need IAM analysis across
+            # every principal; they are left out (indeterminate), not guessed.
+            "access": {
+                "public_read": public_read,
+                "public_list": public_list,
+                "public_write": public_write,
+                "acl_public_read": acl_list,
+                "read_via_resource": pol_read,
+                "latent_public_list": (acl_list or pol_list) and not public_list,
+                "authenticated_read": bool(acl_auth & {"READ", "FULL_CONTROL"}),
+                "authenticated_write": bool(acl_auth & {"WRITE", "FULL_CONTROL"}),
+            },
+        }
+        if algorithm:
+            storage["encryption"]["algorithm"] = algorithm
+        out.append(asset(f"arn:aws:s3:::{name}", "aws_s3_bucket", {"storage": storage}))
     return out
+
+
+HIGH_RISK_PORTS = {22, 3389, 1433, 3306, 5432, 27017, 25}
+WORLD = {"0.0.0.0/0", "::/0"}
 
 
 def map_security_groups(sess, account_id):
     ec2 = sess.client("ec2")
     out = []
     for sg in ec2.describe_security_groups().get("SecurityGroups", []):
-        has_open = False
-        has_broad_cidr = False
+        has_open = False          # any rule from 0.0.0.0/0 or ::/0
+        open_non_http = False     # ... on a port other than 80/443
+        has_broad_cidr = False    # any source wider than a single host
         has_port_range = False
-        high_risk = False
+        high_risk = False         # a high-risk port open to the world
         icmp = False
-        known_ports = {22, 3389, 1433, 3306, 5432, 27017, 25}
         for rule in sg.get("IpPermissions", []):
-            for rng in rule.get("IpRanges", []):
-                cidr = rng.get("CidrIp", "")
-                if cidr == "0.0.0.0/0":
-                    has_open = True
-                elif not cidr.endswith("/32"):
+            proto = rule.get("IpProtocol")
+            fp, tp = rule.get("FromPort"), rule.get("ToPort")
+            all_ports = proto == "-1" or fp is None or (fp, tp) == (0, 65535)
+            ports = range(0, 65536) if all_ports else range(fp, tp + 1)
+            sources = [r.get("CidrIp", "") for r in rule.get("IpRanges", [])] + \
+                      [r.get("CidrIpv6", "") for r in rule.get("Ipv6Ranges", [])]
+            if fp is not None and tp is not None and fp != tp:
+                has_port_range = True
+            for cidr in sources:
+                world = cidr in WORLD
+                if not world and not cidr.endswith(("/32", "/128")):
                     has_broad_cidr = True
-                fp = rule.get("FromPort")
-                tp = rule.get("ToPort")
-                if rule.get("IpProtocol") == "icmp":
+                if not world:
+                    continue
+                has_open = True
+                if proto in ("icmp", "icmpv6"):
                     icmp = True
-                if fp is not None and tp is not None and fp != tp:
-                    has_port_range = True
-                if fp is not None and fp in known_ports:
+                if any(p not in (80, 443) for p in (ports if not all_ports else (0,))):
+                    open_non_http = True
+                if any(p in ports for p in HIGH_RISK_PORTS):
                     high_risk = True
         out.append(asset(
             f"arn:aws:ec2:{sess.region_name}:{account_id}:security-group/{sg['GroupId']}",
@@ -157,7 +224,9 @@ def map_security_groups(sess, account_id):
             }, "compute": {
                 "kind": "security_group",
                 "inbound_rules": {
-                    "broad_cidr_non_http": has_broad_cidr or has_open,
+                    # Both are about the internet (0.0.0.0/0, ::/0), as the
+                    # controls define them: SSH from 10.0.0.0/8 is not open.
+                    "broad_cidr_non_http": open_non_http,
                     "high_risk_ports_unrestricted": high_risk,
                 }
             }}))

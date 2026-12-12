@@ -15,8 +15,15 @@ Users of the zepho monorepo (`aws-lab/experiments`, `ctf/threeway`,
 `ctf/nccgroup`) find it through `IAM_LEAN_ROOT`, which defaults to the
 sibling checkout `../iam-lean`.
 
-Known gaps (from the 2026-12-11 audit; behavior is unchanged by the move):
-- Security groups: `high_risk_ports_unrestricted` and `broad_cidr_non_http`
-  are set for any source range, so SSH from `10.0.0.0/8` is reported as open.
-- S3: Block Public Access and default encryption are read but not emitted,
-  and bucket ACLs are never read, so the S3 public controls are indeterminate.
+Known gaps:
+- IAM: inline-policy conditions are not emitted, so
+  `CTL.IAM.ESCALATE.PUTUSERPOLICY.NOCONDITION.001` is indeterminate.
+- S3: `read_via_identity` and `list_via_identity` need analysis of every IAM
+  principal and are left out (indeterminate), not guessed.
+- Security groups: `ssh_from_cidr_only` and `ssh_from_internal_cidr` are not
+  emitted.
+
+Fixed 2026-12-11: the security-group ingress fields are set only for sources
+open to the internet (0.0.0.0/0, ::/0); S3 now emits Block Public Access,
+default encryption, and public access computed from both bucket ACLs and the
+bucket policy, with IgnorePublicAcls and RestrictPublicBuckets applied.
