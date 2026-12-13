@@ -1,0 +1,8 @@
+{
+  "AttachedPolicies": [
+    {
+      "PolicyName": "AWSCompromisedKeyQuarantineV3",
+      "PolicyArn": "arn:aws:iam::aws:policy/AWSCompromisedKeyQuarantineV3"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "Users": [
+    {
+      "Path": "/",
+      "UserName": "leaked",
+      "UserId": "AIDAEXAMPLE",
+      "Arn": "arn:aws:iam::111111111111:user/leaked",
+      "CreateDate": "2025-06-01T00:00:00+00:00"
+    }
+  ]
+}

@@ -169,12 +169,16 @@ def transformIAMUserAttachedPolicies (raw : Json) (userArn : String := "") : Opt
     let policies := getArr raw "AttachedPolicies"
     let policyArns := policies.filterMap fun p => getOptStr p "PolicyArn"
     let isAdmin := policyArns.any (· == "arn:aws:iam::aws:policy/AdministratorAccess")
+    -- AWS attaches AWSCompromisedKeyQuarantine (or its V2/V3) when it finds one of
+    -- the user's access keys exposed in public code (CTL.IAM.POLICY.QUARANTINE.001).
+    let quarantined := policyArns.any ("arn:aws:iam::aws:policy/AWSCompromisedKeyQuarantine".isPrefixOf ·)
     some (awsAsset arn "aws_iam_user"
       (Json.mkObj [("identity", Json.mkObj [
         ("attached_policy_arns", Json.arr (policyArns.map Json.str).toArray),
         ("is_admin_equivalent", .bool isAdmin),
         ("policies", Json.mkObj [
-          ("has_admin_access", .bool isAdmin)
+          ("has_admin_access", .bool isAdmin),
+          ("has_quarantine_policy", .bool quarantined)
         ])
       ])]))
 

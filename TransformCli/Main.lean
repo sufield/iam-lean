@@ -12,6 +12,7 @@ import Stave.Extract.Misc
 import Stave.Extract.Escalation
 import Stave.Extract.Platform
 import Stave.Extract.Analysis
+import Stave.Extract.LeakedKeys
 
 /-! transform — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
 
@@ -333,6 +334,11 @@ def extractFile (filename : String) (raw : Json) (accountId : String) (now : Str
     [transformLambdaConcurrency raw (entityFromFilename filename "lambda-concurrency-") accountId region]
   else if filename.startsWith "lambda-policy-" then
     [transformLambdaPolicy raw (entityFromFilename filename "lambda-policy-") accountId region]
+  -- get-account-summary and get-credential-report, by name or by content
+  else if filename == "iam_account_summary.json" || getObj raw "SummaryMap" != .null then
+    (transformAccountSummary raw accountId).toList
+  else if filename == "iam_credential_report.json" || (getOptStr raw "ReportFormat").isSome then
+    transformCredentialReport raw accountId now
   -- Unrecognized name: route by content (get-role, get-user, get-*-policy,
   -- describe-domain responses name their entity), otherwise skip
   else extractByContent raw accountId
@@ -414,6 +420,9 @@ def main (args : List String) : IO UInt32 := do
   let mut roleLists : List Json := []
   let mut roleAttached : List (String × Json) := []
   let mut analysisInputs : List (String × Json) := []
+  -- describe-organization and list-users, joined after the loop.
+  let mut orgs : List Json := []
+  let mut userLists : List Json := []
 
   for entry in jsonFiles do
     let content ← IO.FS.readFile entry.path
@@ -450,6 +459,11 @@ def main (args : List String) : IO UInt32 := do
       if fn == "ec2_instances.json" then instanceLists := instanceLists ++ [raw]
       if fn == "iam_instance_profiles.json" then profileLists := profileLists ++ [raw]
       if fn == "iam_roles.json" then roleLists := roleLists ++ [raw]
+      if fn == "iam_users.json" then userLists := userLists ++ [raw]
+      if (getOptStr (getObj raw "Organization") "MasterAccountId").isSome then
+        orgs := orgs ++ [raw]
+        processed := processed + 1
+        continue
       if fn.startsWith "role-attached-" then
         roleAttached := roleAttached ++ [(entityFromFilename fn "role-attached-", raw)]
       if Extract.Analysis.analysisFiles.contains fn then
@@ -761,7 +775,9 @@ def main (args : List String) : IO UInt32 := do
       | .ok a => pure a
       | .error e => IO.eprintln e; return 2
   let exfilAssets := ((input "exfiltration-paths.json").map Extract.Analysis.exfiltration).getD []
-  let analysisAssets := transformSupplyChain roles ++ crossEnvAssets ++ exfilAssets ++ reachAssets
+  let users := userLists.flatMap (getArr · "Users")
+  let orgAssets := orgs.filterMap fun o => transformOrganization o accountId users roles
+  let analysisAssets := transformSupplyChain roles ++ crossEnvAssets ++ exfilAssets ++ reachAssets ++ orgAssets
   let final := mergeAssets (merged ++ escalationAssets ++ wildcardS3Assets ++ groupAdminAssets ++ identityPoolAssets ++ analysisAssets)
   if final.isEmpty then
     IO.eprintln s!"No assets extracted from {processed + skipped} files"

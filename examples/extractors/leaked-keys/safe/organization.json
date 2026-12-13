@@ -1,0 +1,10 @@
+{
+  "Organization": {
+    "Id": "o-exampleorg1",
+    "Arn": "arn:aws:organizations::999999999999:organization/o-exampleorg1",
+    "FeatureSet": "ALL",
+    "MasterAccountArn": "arn:aws:organizations::999999999999:account/o-exampleorg1/999999999999",
+    "MasterAccountId": "999999999999",
+    "MasterAccountEmail": "aws-admin@example.com"
+  }
+}
