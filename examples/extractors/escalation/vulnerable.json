@@ -1,0 +1,6 @@
+{
+  "Principals": [
+    {"Arn": "arn:aws:iam::111111111111:user/dev", "Type": "user",
+     "Actions": ["iam:CreatePolicyVersion", "s3:GetObject"]}
+  ]
+}

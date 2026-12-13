@@ -39,3 +39,7 @@ root = "Stave.Harness.DiffTest"
 [[lean_exe]]
 name = "transform"
 root = "TransformCli.Main"
+
+[[lean_exe]]
+name = "extract"
+root = "ExtractCli.Main"
