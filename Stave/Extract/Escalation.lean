@@ -71,12 +71,17 @@ structure PrincipalPerms where
   principalType : String
   effectiveActions : List String
   adminRoleArns : List String
+  /-- Exclusion lists of Allow+NotAction statements: each grants every
+      action it does not list. -/
+  notActionGrants : List (List String) := []
   deriving BEq
 
 /-- Find escalation vectors a principal can exploit. -/
 def findEscalations (p : PrincipalPerms) : List EscalationVector :=
   knownVectors.filter fun v =>
-    actionsMatch p.effectiveActions v.requiredActions
+    v.requiredActions.all fun req =>
+      actionsMatch p.effectiveActions [req] ||
+      p.notActionGrants.any fun excl => !actionsMatch excl [req]
 
 /-- Transform a list of principals into escalation observations.
     Each matching vector produces a separate asset; deep-merge by ID
@@ -196,3 +201,15 @@ open Extract.Escalation in
     let sub := getObj esc "create_policy_version"
     (getOptBool sub "present").getD false
   | _ => false
+
+-- NotAction s3:* grants iam:CreatePolicyVersion; NotAction iam:* does not.
+open Extract.Escalation in
+#guard
+  let p : PrincipalPerms := { arn := "u", principalType := "user", effectiveActions := [],
+                              adminRoleArns := [], notActionGrants := [["s3:*"]] }
+  (findEscalations p).any (·.propertyKey == "create_policy_version")
+open Extract.Escalation in
+#guard
+  let p : PrincipalPerms := { arn := "u", principalType := "user", effectiveActions := [],
+                              adminRoleArns := [], notActionGrants := [["iam:*"]] }
+  !(findEscalations p).any (·.propertyKey == "create_policy_version")

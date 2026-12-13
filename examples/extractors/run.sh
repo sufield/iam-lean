@@ -39,7 +39,7 @@ fired() { # obs dir -> fired control IDs, one per line
 }
 
 fail=0
-for ex in ${@:-s3 supply-chain cross-env escalation exfiltration reachability leaked-keys}; do
+for ex in ${@:-s3 supply-chain cross-env escalation escalation-notaction exfiltration reachability leaked-keys}; do
   want=$(cat "$HERE/$ex/expected-controls.txt")
   extract "$ex" vulnerable || { echo "FAIL $ex: transform found nothing in the vulnerable input"; fail=1; continue; }
   got=$(fired "$OUT/$ex-vulnerable")

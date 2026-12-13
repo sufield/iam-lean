@@ -200,6 +200,28 @@ private def strList (j : Json) : List String :=
   | Json.arr a => a.toList.filterMap fun j => match j with | Json.str s => some s | _ => none
   | _ => []
 
+/-- The exclusion list of each Allow statement written with NotAction. Such a
+    statement grants every action except those listed, so a flat Action list
+    can't carry it. -/
+def extractNotActionGrants (stmts : List Json) : List (List String) :=
+  stmts.filterMap fun stmt =>
+    if getOptStr stmt "Effect" != some "Allow" then none
+    else
+      let excl := strList (getObj stmt "NotAction")
+      if excl.isEmpty then none else some excl
+
+/-- `excluded` covers `action`: "*", the action itself, or "service:*" (case-insensitive). -/
+def notActionExcludes (excluded : List String) (action : String) : Bool :=
+  let a := action.toLower
+  let svc := (a.splitOn ":").head!
+  excluded.any fun e => let e := e.toLower; e == "*" || e == a || e == svc ++ ":*"
+
+/-- `not_action_grants` property, only when the policy has such statements. -/
+def notActionGrantsField (stmts : List Json) : List (String × Json) :=
+  match extractNotActionGrants stmts with
+  | [] => []
+  | gs => [("not_action_grants", Json.arr (gs.map fun g => Json.arr (g.map Json.str).toArray).toArray)]
+
 /-- An Allow statement grants an S3 action (`s3:…`, `s3:*` or `*`) on every bucket:
 `Resource` is `*` or an `arn:aws:s3:::*` wildcard. -/
 def grantsS3WildcardResource (stmts : List Json) : Bool :=
@@ -216,7 +238,11 @@ private def isAdminPolicy (stmts : List Json) : Bool :=
       | Json.str s => [s]
       | Json.arr a => a.toList.filterMap fun j => match j with | Json.str s => some s | _ => none
       | _ => []
-    effect == "Allow" && (resource == Json.str "*") && actions.any (· == "*")
+    -- NotAction on every resource that still allows IAM is admin-equivalent:
+    -- the holder can attach any policy to itself.
+    let notActs := strList (getObj stmt "NotAction")
+    effect == "Allow" && (resource == Json.str "*") &&
+      (actions.any (· == "*") || (!notActs.isEmpty && !notActionExcludes notActs "iam:AttachUserPolicy"))
 
 def transformManagedPolicyDoc (raw : Json) (accountId : String) (policyName : String := "") : Option ObsAsset :=
   let pv := getObj raw "PolicyVersion"
@@ -233,11 +259,11 @@ def transformManagedPolicyDoc (raw : Json) (accountId : String) (policyName : St
       "aws_iam_policy"
       (Json.mkObj [("identity", Json.mkObj [
         ("kind", .str "policy"),
-        ("policy", Json.mkObj [
+        ("policy", Json.mkObj ([
           ("is_admin", .bool (isAdminPolicy stmts)),
           ("grants_s3_wildcard_resource", .bool (grantsS3WildcardResource stmts)),
           ("actions", Json.arr (actions.map Json.str).toArray)
-        ])
+        ] ++ notActionGrantsField stmts))
       ])]))
 
 -- iam-role-tags.jq: annotated with RoleArn → merge asset
@@ -335,11 +361,11 @@ def transformIAMInlinePolicy (raw : Json) (account : String) : Option ObsAsset :
       "aws_iam_policy"
       (Json.mkObj [("identity", Json.mkObj [
         ("kind", .str "policy"),
-        ("policy", Json.mkObj [
+        ("policy", Json.mkObj ([
           ("shadow_logic", shadowLogic),
           ("grants_s3_wildcard_resource", .bool (grantsS3WildcardResource stmts)),
           ("actions", Json.arr (actions.map Json.str).toArray)
-        ])
+        ] ++ notActionGrantsField stmts))
       ])]))
 
 -- Self-tests
@@ -570,3 +596,9 @@ def transformPolicyVersion (raw : Json) (accountId nameAndVersion : String) : Op
   match transformPolicyVersion raw "1" "my-policy-v1" with
   | some a => a.id == "arn:aws:iam::1:policy/my-policy"
   | none => false
+
+-- NotAction grants everything it does not exclude.
+#guard extractNotActionGrants [Json.mkObj [("Effect", .str "Allow"), ("NotAction", .str "s3:*"), ("Resource", .str "*")]] == [["s3:*"]]
+#guard extractNotActionGrants [Json.mkObj [("Effect", .str "Deny"), ("NotAction", .str "s3:*")]] == []
+#guard isAdminPolicy [Json.mkObj [("Effect", .str "Allow"), ("NotAction", .str "s3:*"), ("Resource", .str "*")]] == true
+#guard isAdminPolicy [Json.mkObj [("Effect", .str "Allow"), ("NotAction", .str "iam:*"), ("Resource", .str "*")]] == false

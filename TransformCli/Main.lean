@@ -634,6 +634,12 @@ def main (args : List String) : IO UInt32 := do
       let strs := actions.filterMap fun j => match j with | Json.str s => some s | _ => none
       if strs.isEmpty then none else some (a.id, strs)
     else none
+  -- NotAction exclusion lists per policy (each grants everything it doesn't list)
+  let policyNotActs : List (String × List (List String)) := merged.filterMap fun a =>
+    if a.assetType == "aws_iam_policy" then
+      let gs := (getArr (getObj (getObj a.properties "identity") "policy") "not_action_grants").map jsonStrs
+      if gs.isEmpty then none else some (a.id, gs)
+    else none
   -- Extract inline policy owner: arn:aws:iam::ACCT:inline-policy/PRINCIPAL/POLICY → PRINCIPAL
   let inlinePolicyOwner (policyArn : String) : Option String :=
     let parts := policyArn.splitOn ":inline-policy/"
@@ -667,7 +673,11 @@ def main (args : List String) : IO UInt32 := do
         | some owner => if owner == principalName then acts else []
         | none => []
       let effectiveActions := managedActions ++ inlineActions
-      if effectiveActions.isEmpty then none
+      let ownsPolicy (pArn : String) : Bool :=
+        attachedArns.any (fun arn => policyNameOf arn == policyNameOf pArn) ||
+        inlinePolicyOwner pArn == some principalName
+      let notActionGrants := policyNotActs.flatMap fun (pArn, gs) => if ownsPolicy pArn then gs else []
+      if effectiveActions.isEmpty && notActionGrants.isEmpty then none
       else
         let pType := if a.assetType == "aws_iam_user" then "user" else "role"
         let adminRoleArns := merged.filterMap fun r =>
@@ -675,7 +685,7 @@ def main (args : List String) : IO UInt32 := do
             let isAdmin := (getOptBool (getObj r.properties "identity") "is_admin_equivalent").getD false
             if isAdmin then some r.id else none
           else none
-        some { arn := a.id, principalType := pType, effectiveActions, adminRoleArns }
+        some { arn := a.id, principalType := pType, effectiveActions, adminRoleArns, notActionGrants }
     else none
   let escalationAssets := Extract.Escalation.transformEscalation principals
 
