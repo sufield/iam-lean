@@ -1,6 +1,0 @@
-{
-  "Principals": [
-    {"Arn": "arn:aws:iam::111111111111:user/dev", "Type": "user",
-     "Actions": ["s3:GetObject", "s3:ListBucket"]}
-  ]
-}

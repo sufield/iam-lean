@@ -21,7 +21,7 @@ IMPORTANT — the `properties` paths below are ILLUSTRATIVE. Confirm the exact p
 catalog expects with:  ./stave contract show <asset_type>   (or `stave forge paths`)
 and adjust the map_* functions. `stave lint` is your safety net for the envelope.
 """
-import argparse, json, os, sys, datetime
+import argparse, csv, io, json, os, sys, time, datetime
 try:
     import boto3
     from botocore.exceptions import ClientError
@@ -376,27 +376,129 @@ def _policy_grants(iam, user_name):
     return escalation, has_admin, actions
 
 
+QUARANTINE_POLICY_PREFIX = "arn:aws:iam::aws:policy/AWSCompromisedKeyQuarantine"
+
+
+def _credential_report(iam):
+    """The IAM credential report as {user name: row}. Generation is asynchronous."""
+    for _ in range(30):
+        if iam.generate_credential_report().get("State") == "COMPLETE":
+            break
+        time.sleep(1)
+    text = iam.get_credential_report()["Content"]
+    if isinstance(text, bytes):
+        text = text.decode("utf-8")
+    return {row["user"]: row for row in csv.DictReader(io.StringIO(text))}
+
+
+def _parse_time(value):
+    """A credential-report timestamp, or None for N/A, no_information and the like."""
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def _unused_days(row, now):
+    """Days the least recently used active credential has gone unused (CIS 1.12).
+
+    For each active credential (console password, access key 1 and 2): days since
+    it was last used, or since it was created or rotated if it was never used.
+    The user's value is the largest. No active credential gives 0: there is
+    nothing to disable.
+    """
+    creds = []
+    if row.get("password_enabled") == "true":
+        creds.append((row.get("password_last_used"), row.get("password_last_changed") or row.get("user_creation_time")))
+    for n in ("1", "2"):
+        if row.get(f"access_key_{n}_active") == "true":
+            creds.append((row.get(f"access_key_{n}_last_used_date"), row.get(f"access_key_{n}_last_rotated")))
+    days = 0
+    for used, created in creds:
+        since = _parse_time(used) or _parse_time(created) or _parse_time(row.get("user_creation_time"))
+        if since:
+            days = max(days, (now - since).days)
+    return days
+
+
 def map_iam_users(sess, account_id):
     iam = sess.client("iam")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        report = _credential_report(iam)
+    except ClientError as e:
+        print(f"warn: credential report: {e}", file=sys.stderr)
+        report = {}
     out = []
     for user in iam.list_users().get("Users", []):
         name = user["UserName"]
         has_inline = len(iam.list_user_policies(UserName=name).get("PolicyNames", [])) > 0
         escalation, has_admin, _ = _policy_grants(iam, name)
-        out.append(asset(
-            user["Arn"], "aws_iam_user",
-            {"identity": {
-                "kind": "user",
-                "policies": {
-                    "has_inline_policies": has_inline,
-                    "has_admin_access": has_admin,
-                },
-                "escalation": escalation,
-            }}))
+        attached = iam.list_attached_user_policies(UserName=name).get("AttachedPolicies", [])
+        identity = {
+            "kind": "user",
+            "policies": {
+                "has_inline_policies": has_inline,
+                "has_admin_access": has_admin,
+                # AWS attaches AWSCompromisedKeyQuarantine (or its V2/V3) when it finds
+                # one of the user's access keys exposed in public code.
+                "has_quarantine_policy": any(
+                    p["PolicyArn"].startswith(QUARANTINE_POLICY_PREFIX) for p in attached),
+            },
+            "escalation": escalation,
+        }
+        if name in report:
+            identity["credentials"] = {"unused_days": _unused_days(report[name], now)}
+        out.append(asset(user["Arn"], "aws_iam_user", {"identity": identity}))
     return out
 
 
-COLLECTORS = [map_password_policy, map_s3, map_security_groups, map_iam_roles, map_iam_users]
+def map_iam_account(sess, account_id):
+    """Root user facts from GetAccountSummary."""
+    summary = sess.client("iam").get_account_summary()["SummaryMap"]
+    return [asset(
+        f"arn:aws:iam::{account_id}:root", "aws_iam_account",
+        {"identity": {
+            "kind": "account",
+            "root": {"has_access_keys": summary.get("AccountAccessKeysPresent", 0) > 0},
+        }})]
+
+
+# Role paths AWS creates and manages: service-linked roles and IAM Identity Center roles.
+AWS_MANAGED_ROLE_PATHS = ("/aws-service-role/", "/aws-reserved/")
+
+
+def map_organization(sess, account_id):
+    """The organization, when this is its management account.
+
+    has_workload_principals is true when the management account has any IAM user,
+    or any role outside the paths AWS manages. Break-glass roles count too: the
+    collector can't tell them apart, so review a finding before acting on it.
+    A member account can't see the management account's principals, and an
+    account outside an organization has none, so neither emits an asset.
+    """
+    try:
+        org = sess.client("organizations").describe_organization()["Organization"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("AWSOrganizationsNotInUseException", "AccessDeniedException"):
+            return []
+        raise
+    if org.get("MasterAccountId") != account_id:
+        return []
+    iam = sess.client("iam")
+    users = iam.list_users().get("Users", [])
+    roles = [r for r in iam.list_roles().get("Roles", [])
+             if not r.get("Path", "/").startswith(AWS_MANAGED_ROLE_PATHS)]
+    return [asset(
+        org["Arn"], "aws_organization",
+        {"identity": {
+            "kind": "organization",
+            "management_account": {"has_workload_principals": bool(users or roles)},
+        }})]
+
+
+COLLECTORS = [map_password_policy, map_s3, map_security_groups, map_iam_roles, map_iam_users,
+              map_iam_account, map_organization]
 
 
 def main():

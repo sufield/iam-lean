@@ -1,0 +1,28 @@
+{
+  "Roles": [
+    {
+      "Arn": "arn:aws:iam::111111111111:role/github-deploy",
+      "RoleName": "github-deploy",
+      "AssumeRolePolicyDocument": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Federated": "arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com"
+            },
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {
+              "StringEquals": {
+                "token.actions.githubusercontent.com:sub": "repo:example-org/app:ref:refs/heads/main"
+              }
+            }
+          }
+        ]
+      },
+      "Path": "/",
+      "RoleId": "AROAEXAMPLE",
+      "CreateDate": "2025-06-01T00:00:00+00:00"
+    }
+  ]
+}

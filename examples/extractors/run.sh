@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the extractor examples: raw input -> Lean extractor -> obs.v0.1 -> stave apply.
+# Run the extractor examples: input folder -> transform -> obs.v0.1 -> stave apply.
 #
 # Usage: examples/extractors/run.sh [example ...]   (default: all)
 #
@@ -7,10 +7,10 @@
 #   docker build -f .devcontainer/lean.Dockerfile -t iam-lean:latest .
 #   STAVE=/path/to/stave   (default: stave on PATH, else ../zepho/stave/stave)
 #
-# Each example has vulnerable and safe inputs and expected-controls.txt.
+# Each example has vulnerable/ and safe/ input folders and expected-controls.txt.
 # PASS means every expected control fires on the vulnerable case and none
-# fires on the safe case. A safe input the extractor finds nothing in
-# (extractor exit 1) is a pass: there is no path to report.
+# fires on the safe case. A safe folder transform finds nothing in
+# (exit 1) is a pass: there is nothing to report.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERE="$ROOT/examples/extractors"
@@ -20,18 +20,13 @@ EVAL_TIME=2026-01-02T00:00:00Z
 [ -x "$STAVE" ] || { echo "stave binary not found; set STAVE=" >&2; exit 2; }
 
 OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
-docker run --rm -v "$ROOT":/work "$IMAGE" lake build extract transform >/dev/null
+docker run --rm -v "$ROOT":/work "$IMAGE" lake build transform >/dev/null
 
-extract() { # example case -> writes $OUT/$1-$2, returns the extractor's exit code
+extract() { # example case -> writes $OUT/$1-$2, returns transform's exit code
   local ex=$1 case=$2 rc=0
-  if [ "$ex" = transform ]; then
-    docker run --rm -v "$ROOT":/work -v "$OUT":/out "$IMAGE" \
-      .lake/build/bin/transform "examples/extractors/transform/$case" "/out/$ex-$case" \
-      --account-id 111111111111 >/dev/null || rc=$?
-  else
-    docker run --rm -v "$ROOT":/work -v "$OUT":/out "$IMAGE" \
-      .lake/build/bin/extract "$ex" "examples/extractors/$ex/$case.json" "/out/$ex-$case" >/dev/null || rc=$?
-  fi
+  docker run --rm -v "$ROOT":/work -v "$OUT":/out "$IMAGE" \
+    .lake/build/bin/transform "examples/extractors/$ex/$case" "/out/$ex-$case" \
+    --account-id 111111111111 >/dev/null || rc=$?
   return $rc
 }
 
@@ -44,9 +39,9 @@ fired() { # obs dir -> fired control IDs, one per line
 }
 
 fail=0
-for ex in ${@:-transform supply-chain cross-env escalation exfiltration reachability}; do
+for ex in ${@:-s3 supply-chain cross-env escalation exfiltration reachability}; do
   want=$(cat "$HERE/$ex/expected-controls.txt")
-  extract "$ex" vulnerable || { echo "FAIL $ex: extractor found nothing in vulnerable input"; fail=1; continue; }
+  extract "$ex" vulnerable || { echo "FAIL $ex: transform found nothing in the vulnerable input"; fail=1; continue; }
   got=$(fired "$OUT/$ex-vulnerable")
   missing=$(comm -23 <(sort <<<"$want") <(sort <<<"$got"))
   safe_hits=""

@@ -11,6 +11,7 @@ import Stave.Extract.VPC
 import Stave.Extract.Misc
 import Stave.Extract.Escalation
 import Stave.Extract.Platform
+import Stave.Extract.Analysis
 
 /-! transform — convert a directory of raw AWS CLI JSON into obs.v0.1 snapshots.
 
@@ -409,6 +410,10 @@ def main (args : List String) : IO UInt32 := do
   let mut lambdaLists : List Json := []
   let mut instanceLists : List Json := []
   let mut profileLists : List Json := []
+  -- Inputs for the analysis extractors (see Stave/Extract/Analysis.lean).
+  let mut roleLists : List Json := []
+  let mut roleAttached : List (String × Json) := []
+  let mut analysisInputs : List (String × Json) := []
 
   for entry in jsonFiles do
     let content ← IO.FS.readFile entry.path
@@ -444,6 +449,13 @@ def main (args : List String) : IO UInt32 := do
       if fn == "lambda_functions.json" then lambdaLists := lambdaLists ++ [raw]
       if fn == "ec2_instances.json" then instanceLists := instanceLists ++ [raw]
       if fn == "iam_instance_profiles.json" then profileLists := profileLists ++ [raw]
+      if fn == "iam_roles.json" then roleLists := roleLists ++ [raw]
+      if fn.startsWith "role-attached-" then
+        roleAttached := roleAttached ++ [(entityFromFilename fn "role-attached-", raw)]
+      if Extract.Analysis.analysisFiles.contains fn then
+        analysisInputs := analysisInputs ++ [(fn, raw)]
+        processed := processed + 1
+        continue
       let assets := extractFile entry.fileName raw accountId (formatUtc nowSecs) region
       if assets.isEmpty then
         skipped := skipped + 1
@@ -556,10 +568,6 @@ def main (args : List String) : IO UInt32 := do
   let snapshotAssets := snapshotLists.flatMap fun raw =>
     transformEBSSnapshots raw accountId region snapshotPerms
   let merged := mergeAssets (merged ++ accessAssets ++ trailAssets ++ snapshotAssets)
-
-  if merged.isEmpty then
-    IO.eprintln s!"No assets extracted from {processed + skipped} files"
-    return 1
 
   -- Post-processing: managed policy versions → the users that attach the policy
   -- (CTL.IAM.POLICY.VERSIONS.*). A non-default version is broader when it allows
@@ -738,7 +746,26 @@ def main (args : List String) : IO UInt32 := do
       if facts.isEmpty then none
       else some (awsAsset a.id a.assetType (Json.mkObj [("identity", Json.mkObj [
         ("cognito", Json.mkObj facts)])]))
-  let final := mergeAssets (merged ++ escalationAssets ++ wildcardS3Assets ++ groupAdminAssets ++ identityPoolAssets)
+  -- Analysis extractors: OIDC supply chain and cross-environment trust from the
+  -- captured roles, exfiltration and reachability from their prepared inputs.
+  let roles := Extract.Analysis.rolesWithAttached roleLists roleAttached
+  let input (name : String) := (analysisInputs.find? (·.1 == name)).map (·.2)
+  let crossEnvAssets ← match input "account-environments.json" with
+    | none => pure []
+    | some env => match Extract.Analysis.crossEnv env roles with
+      | .ok a => pure a
+      | .error e => IO.eprintln e; return 2
+  let reachAssets ← match input "reachability-graph.json" with
+    | none => pure []
+    | some g => match Extract.Analysis.reachability g with
+      | .ok a => pure a
+      | .error e => IO.eprintln e; return 2
+  let exfilAssets := ((input "exfiltration-paths.json").map Extract.Analysis.exfiltration).getD []
+  let analysisAssets := transformSupplyChain roles ++ crossEnvAssets ++ exfilAssets ++ reachAssets
+  let final := mergeAssets (merged ++ escalationAssets ++ wildcardS3Assets ++ groupAdminAssets ++ identityPoolAssets ++ analysisAssets)
+  if final.isEmpty then
+    IO.eprintln s!"No assets extracted from {processed + skipped} files"
+    return 1
   let invalid := final.filter (!·.structurallyValid)
   if !invalid.isEmpty then
     IO.eprintln s!"Validation failed: {invalid.length} invalid asset(s)"
