@@ -83,8 +83,12 @@ def transformIAMRoles (raw : Json) : List ObsAsset :=
         let wildcardTrust := hasWildcardPrincipal trustDoc
         let ownAccount := (principalAccount? arn).getD ""
         let (crossAcct, rootPrincipal, noExternalId) := crossAccountTrust trustDoc ownAccount
+        -- The trust document itself, as a JSON string: Stave's policy export
+        -- reads identity.trust_policy_json to build role-assumption chains.
+        let trustJson : List (String × Json) :=
+          if trustDoc == .null then [] else [("trust_policy_json", .str trustDoc.compress)]
         some (awsAsset arn "aws_iam_role"
-          (Json.mkObj [("identity", Json.mkObj [
+          (Json.mkObj [("identity", Json.mkObj ([
             ("kind", .str "role"),
             ("name", .str name),
             ("trusted_services", Json.arr (services.map Json.str).toArray),
@@ -97,7 +101,7 @@ def transformIAMRoles (raw : Json) : List ObsAsset :=
               ("cross_account_trust_without_external_id", .bool (crossAcct && noExternalId)),
               ("principal_is_account_root", .bool rootPrincipal)
             ])
-          ])]))
+          ] ++ trustJson))]))
     | _, _ => none
 
 -- iam-users.jq: .Users[] → one base aws_iam_user per user
@@ -396,6 +400,18 @@ def transformIAMInlinePolicy (raw : Json) (account : String) : Option ObsAsset :
   ])]
   match transformIAMRoles raw with
   | [a] => a.id == "arn:aws:iam::123:role/MyRole" && a.assetType == "aws_iam_role"
+  | _ => false
+
+-- The trust document is emitted verbatim (compressed) for Stave's policy export.
+#guard
+  let trust := Json.mkObj [("Statement", Json.arr #[Json.mkObj [
+    ("Effect", .str "Allow"), ("Action", .str "sts:AssumeRole"),
+    ("Principal", Json.mkObj [("AWS", .str "arn:aws:iam::123:user/dev")])]])]
+  let raw := Json.mkObj [("Roles", Json.arr #[Json.mkObj [
+    ("RoleName", .str "R"), ("Arn", .str "arn:aws:iam::123:role/R"),
+    ("AssumeRolePolicyDocument", trust)]])]
+  match transformIAMRoles raw with
+  | [a] => ((a.properties.getObjValD "identity").getObjValD "trust_policy_json") == .str trust.compress
   | _ => false
 
 #guard
